@@ -12,9 +12,10 @@
 
 | Компонент | Лицензия | Как используется |
 |---|---|---|
-| whisper.cpp (движок `whisper-cli`) | MIT | запускается как отдельный процесс |
+| whisper.cpp (`libwhisper`, а также движок `whisper-cli` для старого kit-сценария) | MIT | C API в worker демона; CLI остаётся в самостоятельном скрипте |
 | GGML (вычислительная библиотека) и бэкенды `ggml-cpu`/`ggml-vulkan` | MIT | встроены в `whisper-cli` |
-| Модель Whisper `ggml-large-v3-turbo-q8_0.bin` (OpenAI Whisper large-v3-turbo, квантование q8_0) | MIT | файл модели, загружается `whisper-cli` |
+| Модель Whisper `ggml-large-v3-turbo-q8_0.bin` (OpenAI Whisper large-v3-turbo, квантование q8_0) | MIT | файл модели, загружается `libwhisper` worker-ом демона и старым `whisper-cli`-сценарием |
+| Модель Silero VAD `ggml-silero-v6.2.0.bin` | MIT | отдельный необязательный файл модели для фильтрации пауз; скачивается установщиком с проверкой SHA-256 |
 | Qt 6 (`qt6-base`, динамическая линковка) | LGPL-3.0 / GPL-3.0 | `whisper-hotkeyd` слинкован динамически |
 | KDE Frameworks: `kglobalaccel`, `kguiaddons` (динамическая линковка) | LGPL-2.0 / LGPL-3.0 | `whisper-hotkeyd` (глобальный ярлык) |
 | `wl-clipboard` (`wl-copy`) | GPL-3.0-or-later | внешняя утилита, копирует текст в буфер |
@@ -58,6 +59,14 @@ SOFTWARE.
 (лицензия MIT, текст аналогичен приведённому выше). Квантованный файл
 `ggml-large-v3-turbo-q8_0.bin` — результат конвертации этих весов в формат GGML.
 
+### Модель Silero VAD
+
+`ggml-silero-v6.2.0.bin` — GGML-конверсия модели Silero Voice Activity Detector,
+Copyright (c) 2020-present Silero Team, лицензия MIT. Источник файла:
+`ggml-org/whisper-vad` revision `9ffd54a1e1ee413ddf265af9913beaf518d1639b`.
+Лицензия MIT и её условия приведены выше в разделе whisper.cpp/GGML; применяются
+к модели Silero с тем же требованием сохранить уведомление об авторских правах.
+
 ## LGPL / GPL-компоненты (примечания к соблюдению)
 
 - **Qt 6 (LGPL-3.0).** `whisper-hotkeyd` использует Qt только через динамическую
@@ -72,5 +81,5 @@ SOFTWARE.
 
 ## Собственный код
 
-Код проекта (`whisper-hotkeyd.cpp`, `whisper-dictate`, скрипты установки) —
+Код проекта (исходники демона и worker, `whisper-dictate`, скрипты установки) —
 оригинальная разработка, лицензируется по MIT (см. `LICENSE`).

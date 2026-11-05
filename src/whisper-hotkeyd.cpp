@@ -8,12 +8,12 @@
 // Демон владеет всем жизненным циклом диктовки:
 //   - регистрирует глобальный ярлык через KGlobalAccel (по умолчанию Ctrl+E);
 //   - по нажатию сам запускает/останавливает запись (parec | ffmpeg);
-//   - сам вызывает whisper-cli для распознавания и парсит результат;
+//   - передаёт WAV общему worker через libwhisper и публикует результат;
 //   - держит состояние (запись/распознавание/покой) в памяти и переключает
 //     оверлей напрямую — без промежуточного скрипта и state-файла.
 //
-// Ресурсы: в покое несколько МБ RAM. Модель не трогаем — whisper-cli грузит
-// её только на время распознавания.
+// Модель по умолчанию загружается только на время распознавания; настройка
+// может сохранять контекст в дочернем worker до выхода приложения.
 
 #include <QApplication>
 #include <QWidget>
@@ -34,6 +34,7 @@
 #include <QSystemTrayIcon>
 #include <QThread>
 #include <QDateTime>
+#include <QElapsedTimer>
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QFileDialog>
@@ -43,6 +44,8 @@
 #include <QLineEdit>
 #include <QMessageBox>
 #include <QPushButton>
+#include <QCheckBox>
+#include <QComboBox>
 #include <QVBoxLayout>
 #include <QtMath>
 #include <chrono>
@@ -53,6 +56,9 @@
 #include <unistd.h>
 
 #include <KGlobalAccel>
+#include "recognizer-worker.h"
+#include "recognizer-service.h"
+#include "resource-monitor.h"
 
 static const int kPostRollMs = 600;      // хвост после стопа: whisper дорешивает
                                          // последний слог/слово в тишине перед EOF
@@ -156,8 +162,9 @@ static void setNotificationsEnabled(bool enabled)
 
 class SettingsDialog : public QDialog
 {
+    Q_OBJECT
 public:
-    explicit SettingsDialog(QWidget *parent = nullptr)
+    explicit SettingsDialog(bool dictationBusy=false,QWidget *parent = nullptr)
         : QDialog(parent)
     {
         setWindowTitle(QStringLiteral("Настройки Whisper Dictation"));
@@ -169,6 +176,7 @@ public:
             + QStringLiteral("Новая модель будет использована при следующем распознавании."), this);
         description->setWordWrap(true);
         layout->addWidget(description);
+        if(dictationBusy){QLabel *deferred=new QLabel(QStringLiteral("Изменения применятся после текущей диктовки."),this);deferred->setWordWrap(true);layout->addWidget(deferred);}
 
         QFormLayout *form = new QFormLayout();
         QWidget *modelRow = new QWidget(this);
@@ -179,6 +187,32 @@ public:
         modelLayout->addWidget(m_model, 1);
         modelLayout->addWidget(browse);
         form->addRow(QStringLiteral("Модель:"), modelRow);
+        m_keep = new QCheckBox(QStringLiteral("Постоянно держать модель в памяти"), this);
+        m_keep->setChecked(QSettings(QStringLiteral("whisper-dictate"), QStringLiteral("whisper-hotkeyd"))
+                               .value(QStringLiteral("keepModelInMemory"), false).toBool());
+        m_keepHint = new QLabel(QStringLiteral("Ускоряет начало распознавания. Занимает оперативную память, пока приложение запущено. Объём зависит от выбранной модели."), this);
+        m_keepHint->setWordWrap(true);
+        form->addRow(QString(), m_keep);
+        form->addRow(QString(), m_keepHint);
+        m_vad = new QCheckBox(QStringLiteral("Сокращать длинные паузы в записи"), this);
+        m_vad->setChecked(QSettings(QStringLiteral("whisper-dictate"), QStringLiteral("whisper-hotkeyd"))
+                              .value(QStringLiteral("vadEnabled"), false).toBool());
+        m_vadPath = new QLineEdit(QSettings(QStringLiteral("whisper-dictate"), QStringLiteral("whisper-hotkeyd"))
+                                      .value(QStringLiteral("vadModelPath"), dataDir()+QStringLiteral("/models/ggml-silero-v6.2.0.bin")).toString(), this);
+        m_vadModels=new QComboBox(this);
+        const QString vad62=dataDir()+QStringLiteral("/models/ggml-silero-v6.2.0.bin");
+        const QString vad51=dataDir()+QStringLiteral("/models/ggml-silero-v5.1.2.bin");
+        for(const auto &entry:{qMakePair(QStringLiteral("Silero 6.2.0"),vad62),qMakePair(QStringLiteral("Silero 5.1.2"),vad51)})
+            if(QFileInfo(entry.second).isFile()&&QFileInfo(entry.second).isReadable())m_vadModels->addItem(entry.first,entry.second);
+        const QString savedVad=m_vadPath->text();
+        bool foundSaved=false;for(int i=0;i<m_vadModels->count();++i)if(m_vadModels->itemData(i).toString()==savedVad)foundSaved=true;
+        if(!savedVad.isEmpty()&&!foundSaved)m_vadModels->addItem(QStringLiteral("Сохранённый файл: ")+QFileInfo(savedVad).fileName(),savedVad);
+        m_vadModels->addItem(QStringLiteral("Другой файл…"),QString());
+        for(int i=0;i<m_vadModels->count();++i)if(m_vadModels->itemData(i).toString()==savedVad){m_vadModels->setCurrentIndex(i);break;}
+        m_vadBrowse = new QPushButton(QStringLiteral("Обзор..."), this);
+        QWidget *vadRow=new QWidget(this); QVBoxLayout *vadLayout=new QVBoxLayout(vadRow);vadLayout->setContentsMargins(0,0,0,0);QHBoxLayout *vadPick=new QHBoxLayout();vadPick->addWidget(m_vadModels,1);vadPick->addWidget(m_vadBrowse);vadLayout->addLayout(vadPick);vadLayout->addWidget(m_vadPath);
+        form->addRow(QString(),m_vad); form->addRow(QStringLiteral("Модель VAD:"),vadRow);
+        m_vadHint=new QLabel(QStringLiteral("VAD находит речь по всей записи и сокращает длинные паузы в начале, середине и конце. Короткие участки тишины около границ фраз сохраняются. Модель распознавания Whisper выбирается отдельно."),this);m_vadHint->setWordWrap(true);form->addRow(QString(),m_vadHint);
         layout->addLayout(form);
 
         QLabel *hint = new QLabel(
@@ -202,24 +236,63 @@ public:
                 m_model->setText(selected);
             }
         });
+        connect(m_vadBrowse,&QPushButton::clicked,this,[this](){
+            const QString path=QFileDialog::getOpenFileName(this,QStringLiteral("Выберите модель VAD"),QFileInfo(m_vadPath->text()).absolutePath(),QStringLiteral("Модели GGML (*.bin);;Все файлы (*)"));
+            if(!path.isEmpty()){m_vadPath->setText(path);const int idx=qMax(0,m_vadModels->count()-1);m_vadModels->insertItem(idx,QStringLiteral("Выбранный файл: ")+QFileInfo(path).fileName(),path);m_vadModels->setCurrentIndex(idx);}
+        });
+        connect(m_vadModels,qOverload<int>(&QComboBox::activated),this,[this](int index){
+            const QString path=m_vadModels->itemData(index).toString();
+            if(!path.isEmpty()){m_vadPath->setText(path);return;}
+            const QString selected=QFileDialog::getOpenFileName(this,QStringLiteral("Выберите модель VAD"),QFileInfo(m_vadPath->text()).absolutePath(),QStringLiteral("Модели GGML (*.bin);;Все файлы (*)"));
+            if(selected.isEmpty()){for(int i=0;i<m_vadModels->count();++i)if(m_vadModels->itemData(i).toString()==m_vadPath->text()){m_vadModels->setCurrentIndex(i);break;}return;}
+            m_vadPath->setText(selected);const int idx=qMax(0,m_vadModels->count()-1);m_vadModels->insertItem(idx,QStringLiteral("Выбранный файл: ")+QFileInfo(selected).fileName(),selected);m_vadModels->setCurrentIndex(idx);
+        });
+        connect(m_vad,&QCheckBox::toggled,this,[this](bool on){m_vadPath->setEnabled(on);m_vadBrowse->setEnabled(on);m_vadModels->setEnabled(on);});
+        m_vad->toggled(m_vad->isChecked());
+        connect(m_keep,&QCheckBox::toggled,this,[this](bool on){m_keepHint->setText(on&&m_vad->isChecked()?QStringLiteral("Ускоряет начало распознавания. Занимает оперативную память, пока приложение запущено. Объём зависит от выбранной модели. При обработке пауз также сохраняется модель VAD."):QStringLiteral("Ускоряет начало распознавания. Занимает оперативную память, пока приложение запущено. Объём зависит от выбранной модели."));});
+        connect(m_vad,&QCheckBox::toggled,this,[this](bool on){m_keepHint->setText(on&&m_keep->isChecked()?QStringLiteral("Ускоряет начало распознавания. Занимает оперативную память, пока приложение запущено. Объём зависит от выбранной модели. При обработке пауз также сохраняется модель VAD."):QStringLiteral("Ускоряет начало распознавания. Занимает оперативную память, пока приложение запущено. Объём зависит от выбранной модели."));});
         connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
         connect(buttons, &QDialogButtonBox::accepted, this, [this]() {
-            const QString path = QDir::cleanPath(m_model->text().trimmed());
-            if (!QFileInfo(path).isFile()) {
+            auto normalize=[](QString path){path=path.trimmed();if(path.startsWith(QStringLiteral("~/")))path=QDir::homePath()+path.mid(1);if(!QDir::isAbsolutePath(path))return QString();return QDir::cleanPath(path);};
+            const QString path = normalize(m_model->text());
+            const QString vadPath=normalize(m_vadPath->text());
+            if (path.isEmpty() || !QFileInfo(path).isFile() || !QFileInfo(path).isReadable()) {
                 QMessageBox::warning(this, QStringLiteral("Файл не найден"),
-                                     QStringLiteral("Выберите существующий файл модели."));
+                                     QStringLiteral("Выберите читаемый файл модели с абсолютным путём."));
                 return;
             }
+            if(m_vad->isChecked()&&(vadPath.isEmpty()||!QFileInfo(vadPath).isFile()||!QFileInfo(vadPath).isReadable())){QMessageBox::warning(this,QStringLiteral("Файл VAD не найден"),QStringLiteral("Выберите читаемый файл модели VAD."));return;}
             QSettings settings(QStringLiteral("whisper-dictate"),
                                QStringLiteral("whisper-hotkeyd"));
+            const QString oldModel=settings.value(QStringLiteral("modelPath"),modelPath()).toString();
+            const QVariant oldKeep=settings.value(QStringLiteral("keepModelInMemory"),false);
+            const QVariant oldVad=settings.value(QStringLiteral("vadEnabled"),false);
+            const QVariant oldVadPath=settings.value(QStringLiteral("vadModelPath"),QString());
             settings.setValue(QStringLiteral("modelPath"), path);
+            settings.setValue(QStringLiteral("keepModelInMemory"),m_keep->isChecked());
+            settings.setValue(QStringLiteral("vadEnabled"),m_vad->isChecked());
+            settings.setValue(QStringLiteral("vadModelPath"),vadPath.isEmpty()?m_vadPath->text().trimmed():vadPath);
             settings.sync();
+            if(settings.status()!=QSettings::NoError){
+                settings.setValue(QStringLiteral("modelPath"),oldModel);settings.setValue(QStringLiteral("keepModelInMemory"),oldKeep);
+                settings.setValue(QStringLiteral("vadEnabled"),oldVad);settings.setValue(QStringLiteral("vadModelPath"),oldVadPath);settings.sync();
+                QMessageBox::critical(this,QStringLiteral("Ошибка сохранения"),QStringLiteral("Не удалось сохранить настройки."));return;
+            }
+            emit settingsSaved(path,m_keep->isChecked(),m_vad->isChecked(),vadPath);
             accept();
         });
     }
 
+signals:
+    void settingsSaved(const QString &modelPath,bool keep,bool vadEnabled,const QString &vadModelPath);
+
 private:
     QLineEdit *m_model = nullptr;
+    QCheckBox *m_keep=nullptr,*m_vad=nullptr;
+    QLineEdit *m_vadPath=nullptr;
+    QPushButton *m_vadBrowse=nullptr;
+    QComboBox *m_vadModels=nullptr;
+    QLabel *m_keepHint=nullptr,*m_vadHint=nullptr;
 };
 
 class OverlayWidget : public QWidget
@@ -386,10 +459,12 @@ private:
 
 class TrayIndicator : public QObject
 {
+    Q_OBJECT
 public:
-    explicit TrayIndicator(QObject *parent = nullptr)
+    explicit TrayIndicator(const QString &hotkey=QStringLiteral("Ctrl+E"),QObject *parent = nullptr)
         : QObject(parent), m_tray(new QSystemTrayIcon(this)), m_menu(new QMenu())
     {
+        m_hotkeyText=hotkey+QStringLiteral(" — начать или остановить");
         m_status = new QAction(m_menu);
         m_status->setEnabled(false);
         m_menu->addAction(m_status);
@@ -416,39 +491,25 @@ public:
                         showSettings();
                     }
                 });
+        m_pulseTimer=new QTimer(this);m_pulseTimer->setInterval(50);
+        connect(m_pulseTimer,&QTimer::timeout,this,[this](){renderIcon();});
         setState(false, false);
         m_tray->show();
     }
 
     void setState(bool active, bool transcribing)
     {
-        QString label;
-        QColor color;
-        if (transcribing) {
-            label = QStringLiteral("Whisper: распознавание");
-            color = QColor(55, 125, 235);
-        } else if (active) {
-            label = QStringLiteral("Whisper: запись");
-            color = QColor(225, 55, 55);
-        } else {
-            label = QStringLiteral("Whisper: готов");
-            color = QColor(125, 135, 150);
-        }
-
-        QPixmap pixmap(24, 24);
-        pixmap.fill(Qt::transparent);
-        QPainter painter(&pixmap);
-        painter.setRenderHint(QPainter::Antialiasing);
-        painter.setPen(Qt::NoPen);
-        painter.setBrush(QColor(35, 35, 40));
-        painter.drawEllipse(QRectF(2, 2, 20, 20));
-        painter.setBrush(color);
-        painter.drawEllipse(QRectF(6, 6, 12, 12));
-
-        m_tray->setIcon(QIcon(pixmap));
-        m_tray->setToolTip(label + QStringLiteral("\nCtrl+E — начать или остановить"));
-        m_status->setText(label);
+        const bool changed=m_active!=active||m_transcribing!=transcribing;
+        m_active=active;m_transcribing=transcribing;
+        if(changed) { if(m_active||m_transcribing){m_pulseClock.restart();m_pulseTimer->start();}else m_pulseTimer->stop(); }
+        refreshStatus();
     }
+
+    void setRecognizerState(const QString &state,bool keep,const QString &path,const QString &error,bool pending=false)
+    { m_modelState=state;m_keep=keep;m_modelName=QFileInfo(path).completeBaseName();m_modelError=error;m_settingsPending=pending;refreshStatus(); }
+    void setStage(const QString &stage){m_stage=stage;refreshStatus();}
+    void setResourceMetrics(const QString &cpu,const QString &ram,const QStringList &gpu)
+    {m_resourceCpu=cpu;m_resourceRam=ram;m_resourceGpu=gpu;refreshStatus();}
 
 private:
     void showSettings()
@@ -459,19 +520,79 @@ private:
             m_settings->activateWindow();
             return;
         }
-        m_settings = new SettingsDialog();
+        m_settings = new SettingsDialog(m_active||m_transcribing);
         m_settings->setAttribute(Qt::WA_DeleteOnClose);
         connect(m_settings, &QObject::destroyed, this, [this]() {
             m_settings = nullptr;
         });
+        connect(m_settings,&SettingsDialog::settingsSaved,this,[this](const QString &path,bool keep,bool vad,const QString &vadPath){emit settingsApplied(path,keep,vad,vadPath);});
         m_settings->show();
     }
 
+    QColor symbolColor() const
+    {
+        if(m_transcribing)return QColor(QStringLiteral("#3B82F6"));
+        if(m_active)return QColor(QStringLiteral("#EF4444"));
+        if(m_keep&&m_modelState==QStringLiteral("Ready"))return QColor(QStringLiteral("#22C55E"));
+        return QColor(Qt::white);
+    }
+    void refreshStatus()
+    {
+        QString label;
+        if(m_transcribing)label=QStringLiteral("Whisper: распознавание");
+        else if(m_active)label=QStringLiteral("Whisper: запись");
+        else if(m_keep&&m_modelState==QStringLiteral("Ready"))label=QStringLiteral("Whisper: модель готова — ")+m_modelName;
+        else if(m_modelState==QStringLiteral("Loading"))label=QStringLiteral("Whisper: загрузка модели — ")+m_modelName;
+        else if(m_modelState==QStringLiteral("Unloading"))label=QStringLiteral("Whisper: освобождение модели");
+        else if(m_modelState==QStringLiteral("Error"))label=QStringLiteral("Whisper: ошибка распознавателя")+(m_modelError.isEmpty()?QString():QStringLiteral(" — ")+m_modelError);
+        else label=QStringLiteral("Whisper: модель не загружена");
+        m_status->setText(label);
+        QString tooltip=label+QStringLiteral("\n")+m_hotkeyText;
+        if(m_transcribing&&!m_stage.isEmpty()){
+            QString stageText=m_stage;
+            if(m_stage==QStringLiteral("FinalizingAudio"))stageText=QStringLiteral("Подготовка аудио");
+            else if(m_stage==QStringLiteral("WaitingModel"))stageText=QStringLiteral("Ожидание модели");
+            else if(m_stage==QStringLiteral("PreparingSpeech"))stageText=QStringLiteral("Обработка пауз");
+            else if(m_stage==QStringLiteral("Decoding"))stageText=QStringLiteral("Распознавание речи");
+            tooltip+=QStringLiteral("\n")+stageText;
+        }
+        if(m_settingsPending)tooltip+=QStringLiteral("\nИзменения настроек ожидают завершения диктовки");
+        tooltip+=QStringLiteral("\n────────\nCPU: ")+m_resourceCpu+
+                 QStringLiteral("\nRAM: ")+m_resourceRam;
+        for(const QString &row:m_resourceGpu)tooltip+=QStringLiteral("\n")+row;
+        if(tooltip!=m_lastTooltip){m_tray->setToolTip(tooltip);m_lastTooltip=tooltip;}
+        renderIcon();
+    }
+    void renderIcon()
+    {
+        qreal alpha=1.0;
+        if(m_active||m_transcribing){const qreal t=qreal(m_pulseClock.elapsed());alpha=0.725+0.275*qCos(2.0*M_PI*t/1200.0);}
+        QIcon icon;
+        for(int logical:{16,22,24,32,48}) for(int dpr:{1,2}){
+            const int physical=logical*dpr;QPixmap pix(physical,physical);pix.fill(Qt::transparent);pix.setDevicePixelRatio(dpr);
+            QPainter p(&pix);p.setRenderHint(QPainter::Antialiasing);p.scale(qreal(logical)/24.0,qreal(logical)/24.0);
+            p.setPen(QPen(QColor(QStringLiteral("#AEB6C2")),1.0));p.setBrush(QColor(QStringLiteral("#232328")));p.drawEllipse(QRectF(1,1,22,22));
+            QColor c=symbolColor();c.setAlphaF(alpha);p.setPen(QPen(c,1.5,Qt::SolidLine,Qt::RoundCap,Qt::RoundJoin));p.setBrush(c);
+            p.drawRoundedRect(QRectF(9,5,6,10),3,3);p.setBrush(Qt::NoBrush);QPainterPath holder;holder.moveTo(7,13);holder.cubicTo(7,18.5,17,18.5,17,13);p.drawPath(holder);p.drawLine(QPointF(12,18),QPointF(12,20));p.drawLine(QPointF(9,20),QPointF(15,20));p.end();icon.addPixmap(pix);
+        }
+        m_tray->setIcon(icon);
+    }
+
+signals:
+    void settingsApplied(const QString &modelPath,bool keep,bool vadEnabled,const QString &vadModelPath);
+
+private:
     QSystemTrayIcon *m_tray;
     QMenu *m_menu;
     QAction *m_status;
     QAction *m_notifications;
     SettingsDialog *m_settings = nullptr;
+    QTimer *m_pulseTimer=nullptr;
+    QElapsedTimer m_pulseClock;
+    bool m_active=false,m_transcribing=false,m_keep=false,m_settingsPending=false;
+    QString m_modelState=QStringLiteral("Unloaded"),m_modelName,m_modelError,m_hotkeyText,m_stage;
+    QString m_resourceCpu=QStringLiteral("…"),m_resourceRam=QStringLiteral("н/д"),m_lastTooltip;
+    QStringList m_resourceGpu{QStringLiteral("GPU: н/д")};
 };
 
 // --- контроллер диктовки ------------------------------------------------
@@ -483,6 +604,34 @@ public:
     explicit DictationController(OverlayWidget *overlay, QObject *parent = nullptr)
         : QObject(parent), m_overlay(overlay)
     {
+        m_recognizer = new RecognizerService(this);
+        QSettings recognizerSettings(QStringLiteral("whisper-dictate"), QStringLiteral("whisper-hotkeyd"));
+        m_desiredModel=QDir::cleanPath(QFileInfo(modelPath()).absoluteFilePath());
+        m_desiredKeep=recognizerSettings.value(QStringLiteral("keepModelInMemory"),false).toBool();
+        m_desiredVad=recognizerSettings.value(QStringLiteral("vadEnabled"),false).toBool();
+        m_desiredVadPath=recognizerSettings.value(QStringLiteral("vadModelPath"),QString()).toString();
+        m_appliedModel=m_desiredModel;
+        m_appliedKeep=m_desiredKeep;m_appliedVad=m_desiredVad;m_appliedVadPath=m_desiredVadPath;
+        connect(m_recognizer, &RecognizerService::completed, this,
+                [this](bool ok, bool empty, const QString &, const QString &message) {
+            if (!ok) { const bool already=m_recognizerErrorNotified;m_recognizerErrorNotified=true;finishFailure(message,already); return; }
+            if (empty) { finishEmpty(); return; }
+            readResult();
+        });
+        connect(m_recognizer,&RecognizerService::stateChanged,this,[this](){
+            const QString state=m_recognizer->modelState();
+            if(m_state==State::Transcribing&&state==QStringLiteral("Ready"))m_operationStage=m_jobVad?QStringLiteral("PreparingSpeech"):QStringLiteral("Decoding");
+            if(state==QStringLiteral("Error")&&m_state==State::Recording)m_recordingRecognizerFailed=true;
+            if(state==QStringLiteral("Error")&&!m_recognizerErrorNotified){m_recognizerErrorNotified=true;beep(QStringLiteral("beep_err"));notify(QStringLiteral("Ошибка распознавателя"),m_recognizer->errorMessage());}
+            else if(state!=QStringLiteral("Error"))m_recognizerErrorNotified=false;
+            emit recognizerChanged(state,m_desiredKeep,m_desiredModel,m_recognizer->errorMessage(),m_settingsPending);
+            emit operationStageChanged(m_operationStage);
+        });
+        connect(m_recognizer,&RecognizerService::processesChanged,this,[this](){publishProcessRoots();});
+        connect(m_recognizer,&RecognizerService::progressReceived,this,[this](int){
+            if(m_state==State::Transcribing&&m_jobVad){m_operationStage=QStringLiteral("Decoding");emit operationStageChanged(m_operationStage);}
+        });
+        m_recognizer->applySettings(m_desiredModel,m_desiredKeep,m_desiredVad,m_desiredVadPath);
         m_parec = new QProcess(this);
         m_ffmpeg = new QProcess(this);
 
@@ -508,10 +657,12 @@ public:
         // Закрываем НЕ сразу, а только когда Qt допишет в ffmpeg последний кусок
         // звука (иначе хвост фразы теряется).
         connect(m_parec, &QProcess::finished, this, [this](int, QProcess::ExitStatus) {
+            publishProcessRoots();
             m_ffmpeg->write(m_parec->readAllStandardOutput());
             flushAndCloseFfmpegInput();
         });
         connect(m_ffmpeg, &QProcess::finished, this, [this](int code, QProcess::ExitStatus st) {
+            publishProcessRoots();
             logMsg(QStringLiteral("[ffmpeg] finished code=%1 exit=%2")
                        .arg(code).arg(qint64(st)));
             onRecordingFinished();
@@ -522,6 +673,8 @@ public:
         connect(m_parec, &QProcess::errorOccurred, this, [this](QProcess::ProcessError e) {
             logMsg(QStringLiteral("[parec] errorOccurred=%1").arg(qint64(e)));
         });
+        connect(m_parec,&QProcess::started,this,[this](){publishProcessRoots();});
+        connect(m_ffmpeg,&QProcess::started,this,[this](){publishProcessRoots();});
 
         // Страховка от зависания: если после стопа ffmpeg не завершится сам,
         // форсируем переход к распознаванию (не блокируя GUI waitForFinished'ом).
@@ -532,6 +685,20 @@ public:
             onStopDeadline();
         });
     }
+
+    void applySettings(const QString &model,bool keep,bool vad,const QString &vadPath)
+    {
+        m_desiredModel=model;m_desiredKeep=keep;m_desiredVad=vad;m_desiredVadPath=vadPath;
+        if(m_state==State::Idle){m_settingsPending=true;applyDesiredSettings();}
+        else m_settingsPending=true;
+        emit busyChanged(m_state!=State::Idle,m_state==State::Transcribing);
+        emit recognizerChanged(m_recognizer->modelState(),m_desiredKeep,m_desiredModel,m_recognizer->errorMessage(),m_settingsPending);
+        emit operationStageChanged(m_operationStage);
+        publishProcessRoots();
+    }
+
+    void publishCurrentState()
+    { emit recognizerChanged(m_recognizer->modelState(),m_desiredKeep,m_desiredModel,m_recognizer->errorMessage(),m_settingsPending);publishProcessRoots(); }
 
     // Вызывается по нажатию горячей клавиши: начать/остановить диктовку.
     void toggle()
@@ -552,9 +719,22 @@ public:
 signals:
     // Оверлей слушает напрямую через состояние.
     void busyChanged(bool active, bool transcribing);
+    void recognizerChanged(const QString &state,bool keep,const QString &model,const QString &error,bool settingsPending);
+    void operationStageChanged(const QString &stage);
+    void processRootsChanged(const QList<qint64> &pids);
 
 private:
     enum class State { Idle, Recording, Transcribing };
+
+    void applyDesiredSettings()
+    {
+        if(m_settingsPending){
+            m_appliedModel=m_desiredModel;m_appliedKeep=m_desiredKeep;m_appliedVad=m_desiredVad;m_appliedVadPath=m_desiredVadPath;
+            m_jobModel=m_appliedModel;m_jobKeep=m_appliedKeep;m_jobVad=m_appliedVad;
+            m_recognizer->applySettings(m_appliedModel,m_appliedKeep,m_appliedVad,m_appliedVadPath);
+            m_settingsPending=false;
+        }
+    }
 
     void setOverlay()
     {
@@ -563,6 +743,19 @@ private:
         m_overlay->setDisplay(tr);
         m_overlay->setVisible(active);
         emit busyChanged(active, tr);
+        emit recognizerChanged(m_recognizer->modelState(),m_desiredKeep,m_desiredModel,m_recognizer->errorMessage(),m_settingsPending);
+        emit operationStageChanged(m_operationStage);
+        publishProcessRoots();
+    }
+
+    void publishProcessRoots()
+    {
+        QList<qint64> pids;
+        const qint64 worker=m_recognizer?m_recognizer->workerPid():0;
+        const qint64 ffmpeg=m_ffmpeg?m_ffmpeg->processId():0;
+        const qint64 parec=m_parec?m_parec->processId():0;
+        for(qint64 pid:{worker,ffmpeg,parec})if(pid>0&&!pids.contains(pid))pids.append(pid);
+        emit processRootsChanged(pids);
     }
 
     void startRecording()
@@ -574,6 +767,7 @@ private:
             notify(QStringLiteral("Ошибка записи"), QStringLiteral("Предыдущая запись ещё завершается"));
             return;
         }
+        m_jobModel=m_appliedModel;m_jobVad=m_appliedVad;m_jobKeep=m_appliedKeep;
         m_state = State::Recording;
         setOverlay();
         beep(QStringLiteral("beep_start"));
@@ -600,6 +794,7 @@ private:
             m_ffmpeg->kill();
             m_parec->kill();
             m_state = State::Idle;
+            applyDesiredSettings();
             setOverlay();
             beep(QStringLiteral("beep_err"));
             notify(QStringLiteral("Ошибка записи"), QStringLiteral("Проверь parec, ffmpeg и микрофон"));
@@ -611,6 +806,7 @@ private:
         // добираем хвост последних слов, потом плавно останавливаем parec
         beep(QStringLiteral("beep_stop"));
         m_state = State::Transcribing;
+        m_operationStage=QStringLiteral("FinalizingAudio");
         setOverlay();
         notify(QStringLiteral("Распознаю..."), QString());
         logMsg(QStringLiteral("запись остановлена, распознаю..."));
@@ -636,6 +832,7 @@ private:
             beep(QStringLiteral("beep_err"));
             logMsg(QStringLiteral("ОШИБКА записи: ffmpeg завершился при старте"));
             m_state = State::Idle;
+            applyDesiredSettings();
             setOverlay();
             notify(QStringLiteral("Ошибка записи"), QStringLiteral("Проверь микрофон"));
             return;
@@ -692,6 +889,13 @@ private:
             return;
         }
         m_outputPath = m_audioPath.left(m_audioPath.size() - QStringLiteral(".wav").size());
+        if(m_recordingRecognizerFailed){
+            m_recordingRecognizerFailed=false;
+            finishFailure(m_recognizer->errorMessage(),true);
+            return;
+        }
+        m_operationStage=m_recognizer->ready()?(m_jobVad?QStringLiteral("PreparingSpeech"):QStringLiteral("Decoding")):QStringLiteral("WaitingModel");
+        emit operationStageChanged(m_operationStage);
         transcribe();
     }
 
@@ -737,35 +941,15 @@ private:
 
     void transcribe()
     {
-        const QString selectedModel = modelPath();
-        if (!QFileInfo(selectedModel).isFile()) {
-            logMsg(QStringLiteral("ОШИБКА: файл модели не найден: ") + selectedModel);
-            finishFailure(QStringLiteral("Выбранный файл модели не найден"));
+        const QString selectedModel = m_jobModel;
+        if (!QFileInfo(selectedModel).isFile() || !QFileInfo(selectedModel).isReadable()) {
+            logMsg(QStringLiteral("ОШИБКА: файл модели не найден/не читается: ") + selectedModel);
+            finishFailure(QStringLiteral("Выбранный файл модели не найден или не читается"));
             return;
         }
-        logMsg(QStringLiteral("запуск whisper-cli, модель: ") + selectedModel);
+        logMsg(QStringLiteral("запуск recognizer worker, модель: ") + selectedModel);
         notify(QStringLiteral("Распознаю..."), QString());
-
-        QProcess *w = new QProcess(this);
-        w->setProcessChannelMode(QProcess::ForwardedErrorChannel);
-        w->setProgram(QStringLiteral("whisper-cli"));
-        w->setArguments({QStringLiteral("-m"), selectedModel,
-                         QStringLiteral("-f"), m_audioPath,
-                         QStringLiteral("-l"), QStringLiteral("ru"),
-                         QStringLiteral("--prompt"), hotwordPrompt(),
-                         QStringLiteral("-otxt"), QStringLiteral("-of"), m_outputPath,
-                         QStringLiteral("-np"), QStringLiteral("-t"),
-                         QString::number(QThread::idealThreadCount())});
-        connect(w, &QProcess::finished, this, [this](int exitCode, QProcess::ExitStatus) {
-            QProcess *wdel = qobject_cast<QProcess *>(sender());
-            wdel->deleteLater();
-            if (exitCode != 0) {
-                finishFailure(QStringLiteral("Проверь файл модели и журнал"));
-                return;
-            }
-            readResult();
-        });
-        w->start();
+        m_recognizer->transcribe(m_audioPath, m_outputPath, hotwordPrompt());
     }
 
     void readResult()
@@ -799,38 +983,54 @@ private:
         }
 
         m_state = State::Idle;
+        m_audioPath.clear();
+        m_outputPath.clear();
+        m_operationStage.clear();
+        applyDesiredSettings();
         setOverlay();
         logMsg(QStringLiteral("готово: ") + text);
         notify(QStringLiteral("Готово — Ctrl+V"), text);
-        m_audioPath.clear();
-        m_outputPath.clear();
     }
 
-    void finishFailure(const QString &message = QStringLiteral("Повтори попытку"))
+    void finishFailure(const QString &message = QStringLiteral("Повтори попытку"),bool notificationAlreadyShown=false)
     {
-        beep(QStringLiteral("beep_err"));
+        if(!notificationAlreadyShown)beep(QStringLiteral("beep_err"));
         logMsg(QStringLiteral("ОШИБКА распознавания"));
         archiveText(QStringLiteral("ОШИБКА распознавания"));
         m_state = State::Idle;
-        setOverlay();
-        notify(QStringLiteral("Ошибка распознавания"), message);
         m_audioPath.clear();
         m_outputPath.clear();
+        m_operationStage.clear();
+        applyDesiredSettings();
+        setOverlay();
+        if(!notificationAlreadyShown)notify(QStringLiteral("Ошибка распознавания"), message);
     }
 
     void finishEmpty()
     {
         archiveText(QStringLiteral("ничего не распознано"));
         m_state = State::Idle;
+        m_audioPath.clear();
+        m_outputPath.clear();
+        m_operationStage.clear();
+        applyDesiredSettings();
         setOverlay();
         logMsg(QStringLiteral("ничего не распознано"));
         notify(QStringLiteral("Ничего не распознано"),
                QStringLiteral("Повтори: нажми клавишу, говори, нажми ещё раз"));
-        m_audioPath.clear();
-        m_outputPath.clear();
     }
 
     OverlayWidget *m_overlay = nullptr;
+    RecognizerService *m_recognizer = nullptr;
+    QString m_desiredModel,m_desiredVadPath;
+    QString m_appliedModel,m_jobModel;
+    QString m_appliedVadPath;
+    bool m_desiredKeep=false,m_desiredVad=false,m_settingsPending=false;
+    bool m_appliedKeep=false,m_appliedVad=false;
+    bool m_jobKeep=false,m_jobVad=false;
+    bool m_recognizerErrorNotified=false;
+    bool m_recordingRecognizerFailed=false;
+    QString m_operationStage;
     QProcess *m_parec = nullptr;
     QProcess *m_ffmpeg = nullptr;
     QTimer *m_stopDeadline = nullptr;
@@ -846,6 +1046,10 @@ private:
 
 int main(int argc, char **argv)
 {
+    if (argc > 1 && QByteArray(argv[1]) == QByteArrayLiteral("--recognizer-worker")) {
+        QCoreApplication worker(argc, argv);
+        return runRecognizerWorker();
+    }
     QApplication app(argc, argv);
     app.setQuitOnLastWindowClosed(false);
     app.setApplicationName(QStringLiteral("whisper-hotkeyd"));
@@ -865,14 +1069,23 @@ int main(int argc, char **argv)
     KGlobalAccel::self()->setShortcut(action, QList<QKeySequence>{hotkey});
 
     OverlayWidget overlay;
-    TrayIndicator tray;
+    TrayIndicator tray(hotkey.toString());
     DictationController controller(&overlay);
 
     QObject::connect(action, &QAction::triggered, &controller, &DictationController::toggle);
+    QObject::connect(&tray,&TrayIndicator::settingsApplied,&controller,&DictationController::applySettings);
     QObject::connect(&controller, &DictationController::busyChanged,
                      &tray, [&tray](bool active, bool transcribing) {
                          tray.setState(active, transcribing);
                      });
+    QObject::connect(&controller,&DictationController::recognizerChanged,&tray,&TrayIndicator::setRecognizerState);
+    QObject::connect(&controller,&DictationController::operationStageChanged,&tray,&TrayIndicator::setStage);
+    ResourceMonitor resources;
+    QObject::connect(&controller,&DictationController::processRootsChanged,&resources,&ResourceMonitor::setProcesses);
+    QObject::connect(&controller,&DictationController::busyChanged,&resources,&ResourceMonitor::setBusy);
+    QObject::connect(&resources,&ResourceMonitor::metricsChanged,&tray,&TrayIndicator::setResourceMetrics);
+    controller.publishCurrentState();
+    resources.setProcesses({});resources.setBusy(false);resources.start();
 
     std::fprintf(stderr, "whisper-hotkeyd %s: hotkey=%s model=%s (idle: ~few MB RAM)\n",
                  app.applicationVersion().toUtf8().constData(),

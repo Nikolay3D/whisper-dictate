@@ -8,12 +8,21 @@ BEEPS="beep_start.wav beep_stop.wav beep_err.wav"
 MODEL_URL="https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q8_0.bin"
 MODEL_FILE="$HOME/.local/share/whisper/models/ggml-large-v3-turbo-q8_0.bin"
 MODEL_SIZE_EXPECTED=874188075
+VAD_URL="https://huggingface.co/ggml-org/whisper-vad/resolve/9ffd54a1e1ee413ddf265af9913beaf518d1639b/ggml-silero-v6.2.0.bin"
+VAD_FILE="$HOME/.local/share/whisper/models/ggml-silero-v6.2.0.bin"
+VAD_SHA256="2aa269b785eeb53a82983a20501ddf7c1d9c48e33ab63a41391ac6c9f7fb6987"
+daemon_installed=false
+
+check_vad_sha() {
+    local file="$1"
+    (cd "$(dirname "$file")" && printf '%s  %s\n' "$VAD_SHA256" "$(basename "$file")" | sha256sum -c --status)
+}
 
 cd "$(dirname "$0")"   # работаем из директории набора
 
 pkg_list="whisper-cpp ggml-cpu ggml-vulkan wl-clipboard"
 
-echo "==> 1/5 Пакеты из официальных репо Arch (потребуется sudo)"
+echo "==> 1/6 Пакеты из официальных репо Arch (потребуется sudo)"
 echo "    устанавливаются в систему (см. /usr/bin, /usr/lib):"
 for p in $pkg_list; do
     echo "      [$p]"
@@ -21,14 +30,14 @@ done
 sudo pacman -S --needed $pkg_list
 
 echo
-echo "==> 2/5 Директории пользователя"
+echo "==> 2/6 Директории пользователя"
 mkdir -p "$HOME/.local/bin" "$HOME/.local/share/whisper/models" "$HOME/.local/share/whisper/tmp" "$HOME/.config/autostart"
 echo "      создано:  $HOME/.local/bin"
 echo "                $HOME/.local/share/whisper/models"
 echo "                $HOME/.local/share/whisper/tmp"
 
 echo
-echo "==> 3/5 Скрипт и звуки"
+echo "==> 3/6 Скрипт и звуки"
 install -m 755 "$SCRIPT_NAME" "$HOME/.local/bin/$SCRIPT_NAME"
 echo "      $PWD/$SCRIPT_NAME  ->  $HOME/.local/bin/$SCRIPT_NAME"
 for b in $BEEPS; do
@@ -37,28 +46,57 @@ for b in $BEEPS; do
 done
 
 echo
-echo "==> 4/5 Демон горячей клавиши"
+echo "==> 4/6 Демон горячей клавиши"
 if [ -x "../src/build/whisper-hotkeyd" ]; then
     install -m 755 "../src/build/whisper-hotkeyd" "$HOME/.local/bin/whisper-hotkeyd"
     sed "s|^Exec=.*|Exec=$HOME/.local/bin/whisper-hotkeyd|" \
         "../src/whisper-hotkeyd.desktop" > "$HOME/.config/autostart/whisper-hotkeyd.desktop"
-    pkill -x whisper-hotkeyd 2>/dev/null || true
-    nohup "$HOME/.local/bin/whisper-hotkeyd" \
-        </dev/null >>"$HOME/.local/share/whisper/tmp/daemon.log" 2>&1 &
+    daemon_installed=true
     echo "      демон и автозапуск установлены"
-    echo "      демон запущен в текущей сессии"
 else
     echo "      сборка демона не найдена, пропускаю"
 fi
 
 echo
-echo "==> 5/5 Модель ($(( MODEL_SIZE_EXPECTED / 1024 / 1024 )) МБ)"
+echo "==> 5/6 Модель ($(( MODEL_SIZE_EXPECTED / 1024 / 1024 )) МБ)"
 echo "      ->  $MODEL_FILE"
 if [ -s "$MODEL_FILE" ] && [ "$(stat -c%s "$MODEL_FILE")" -eq "$MODEL_SIZE_EXPECTED" ]; then
     echo "    уже скачана, пропускаю."
 else
     curl -L --fail --progress-bar -o "$MODEL_FILE" "$MODEL_URL"
     [ "$(stat -c%s "$MODEL_FILE")" -eq "$MODEL_SIZE_EXPECTED" ] || { echo "    ОШИБКА: размер файла не совпал"; rm -f "$MODEL_FILE"; exit 1; }
+fi
+
+echo
+echo "==> 6/6 Модель обработки пауз Silero VAD 6.2.0"
+echo "      ->  $VAD_FILE"
+if [ -f "$VAD_FILE" ] && check_vad_sha "$VAD_FILE"; then
+    echo "    уже установлена и проверена, пропускаю."
+else
+    vad_tmp=$(mktemp "$VAD_FILE.tmp.XXXXXX")
+    if ! curl -L --fail --progress-bar -o "$vad_tmp" "$VAD_URL"; then
+        rm -f "$vad_tmp"
+        echo "    ОШИБКА: не удалось скачать модель VAD" >&2
+        exit 1
+    fi
+    if ! check_vad_sha "$vad_tmp"; then
+        rm -f "$vad_tmp"
+        echo "    ОШИБКА: SHA-256 модели VAD не совпал" >&2
+        exit 1
+    fi
+    mv -f "$vad_tmp" "$VAD_FILE"
+    echo "    модель скачана и проверена."
+fi
+
+if [ "$daemon_installed" = true ]; then
+    running_pid=$(ps -eo pid=,args= | awk -v bin="$HOME/.local/bin/whisper-hotkeyd" '$2 == bin && $3 != "--recognizer-worker" { print $1; exit }')
+    if [ -z "$running_pid" ]; then
+        setsid -f "$HOME/.local/bin/whisper-hotkeyd" \
+            </dev/null >>"$HOME/.local/share/whisper/tmp/daemon.log" 2>&1
+        echo "      демон запущен в текущей сессии"
+    else
+        echo "      демон уже запущен (PID $running_pid); перезапусти его, чтобы применить обновление"
+    fi
 fi
 
 echo

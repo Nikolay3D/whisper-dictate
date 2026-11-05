@@ -6,8 +6,11 @@
 Нажал горячую клавишу → говоришь → нажал → текст в буфере обмена. Русский + английские кодовые термины.
 Работает полностью офлайн.
 
-Схема: `whisper-hotkeyd` (глобальный ярлык Ctrl+E через KGlobalAccel) запускает `whisper-dictate`
-(скрипт записи/распознавания), тот держит в памяти модель **только** на время распознавания.
+Схема основного приложения: `whisper-hotkeyd` (глобальный ярлык через KGlobalAccel) сам
+записывает WAV и управляет дочерним `whisper-hotkeyd --recognizer-worker`, который
+использует системную `libwhisper`. По умолчанию контекст модели живёт только во время
+одного распознавания; настройка может сохранять его в worker до выхода приложения.
+`kit/whisper-dictate` остаётся независимым старым сценарием на `whisper-cli`.
 
 ## Структура
 
@@ -21,6 +24,9 @@ whisper-dictate/
 │   └── beep_*.wav        — звуки старт/стоп/ошибка
 ├── src/            — исходники демона
 │   ├── whisper-hotkeyd.cpp  — Qt6/KF6: глобальный ярлык + оверлей записи/распознавания
+│   ├── recognizer-service.{h,cpp} — асинхронный процесс и JSON-lines протокол
+│   ├── recognizer-worker.{h,cpp}  — C API libwhisper, WAV PCM и Silero VAD
+│   ├── resource-monitor.{h,cpp} — метрики собственных процессов через /proc
 │   ├── CMakeLists.txt       — сборка demoна, цель `whisper-hotkeyd`
 │   └── whisper-hotkeyd.desktop — автозапуск (копируется в ~/.config/autostart)
 ├── LICENSE                — MIT (собственный код)
@@ -30,14 +36,14 @@ whisper-dictate/
 
 ## Ключевые точки интеграции
 
-- **Статус-файл** `~/.local/share/whisper/tmp/state` — значения `recording` / `transcribing` / `idle`.
-  Пишет `kit/whisper-dictate`, читает демон каждые 400 мс и переключает оверлей. Не сломать инвариант:
-  скрипт обязан выставить `idle` на всех путях завершения.
-- **Активность записи**: pid-файл `${XDG_RUNTIME_DIR:-/tmp}/whisper-dictate.pid` (PID группы setsid
-  из `parec | ffmpeg`). У демона есть фолбэк на pid-файл, если state-файла нет (старый скрипт).
+- **Статус диктовки** хранится в `DictationController`; состояние worker отслеживается
+  отдельно в `RecognizerService`. Не связывать их с pid/state-файлами старого скрипта.
 - **Ограничение записи**: `MAX_RECORD_SECONDS=${WHISPER_MAX_SECONDS:-300}` — автопрерывание записи.
-- **Модель**: `~/.local/share/whisper/models/ggml-large-v3-turbo-q8_0.bin` (874 МБ, gguf q8_0).
-  Путь зашит в `kit/whisper-dictate`. Распознавание: `whisper-cli -m ... -l ru --prompt "$HOTWORDS" -otxt -of ... -np -t $(nproc)`.
+- **Модель Whisper** по умолчанию: `~/.local/share/whisper/models/ggml-large-v3-turbo-q8_0.bin`.
+  Демон читает выбранный путь из QSettings и использует `libwhisper`; standalone kit-script
+  по-прежнему вызывает `whisper-cli` со своим фиксированным путём.
+- **Silero VAD** по умолчанию: `~/.local/share/whisper/models/ggml-silero-v6.2.0.bin`;
+  обработка пауз выключена, пока пользователь её не включит.
 
 ## Команды
 
@@ -65,7 +71,8 @@ bash -n kit/whisper-dictate kit/install.sh kit/uninstall.sh
 - C++: Qt6 + KF6, C++17; окно оверлея frameless + WindowStaysOnTopHint.
 - Без новых зависимостей сверх уже используемых (whisper-cpp, ggml, wl-clipboard, ffmpeg, parec,
   Qt6, KF6 GlobalAccel). Добавление — только по явному запросу.
-- Изменение путей модели/статуса — синхронно в `kit/whisper-dictate` и `src/whisper-hotkeyd.cpp`.
+- Изменение путей standalone-скрипта синхронно в `kit/whisper-dictate` и установленной копии;
+  настройки основного демона хранятся в QSettings.
 - Кит и установленная копия должны совпадать: после правок `kit/whisper-dictate` → `cp` в `~/.local/bin/`.
 - Логи/сообщения пользователю — краткие и понятные, состояние показывается и звуком, и уведомлением KDE.
 
