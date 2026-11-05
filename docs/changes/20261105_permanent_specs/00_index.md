@@ -11,8 +11,8 @@ Non-scope: изменение кода и поведения программы;
 
 | ID | Файл | Зависимости | Статус | Attempt / review | Принятый commit |
 | --- | --- | --- | --- | --- | --- |
-| 01 | 01_permanent_docs.md | none | pending | none | none |
-| 02 | 02_migrate_backlog.md | 01 | pending | none | none |
+| 01 | 01_permanent_docs.md | none | accepted | reports/01_attempt_01.md, reports/01_review_01.md, reports/01_attempt_02.md, reports/01_review_02.md | `32aa662` |
+| 02 | 02_migrate_backlog.md | 01 | in_progress | none | none |
 | 03 | 03_final_acceptance.md | 01, 02 | pending | none | none |
 
 ## Внедрение / принятые решения
