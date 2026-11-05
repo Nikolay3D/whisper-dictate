@@ -22,6 +22,7 @@ public:
 signals:
     void stageChanged(const QString &stage);
     void progressChanged(int percent);
+    void validated(double duration, bool scanningBoundaries);
     void prepared(double duration, int chunkCount);
     void chunkReady(int index, const QString &wavPath, double seconds);
     void failed(const QString &message);

@@ -17,6 +17,7 @@ FileTranscription::FileTranscription(RecognizerService *recognizer,QObject *pare
 {
     m_preparation=new AudioFilePreparation(this);
     connect(m_preparation,&AudioFilePreparation::stageChanged,this,&FileTranscription::stageChanged);
+    connect(m_preparation,&AudioFilePreparation::validated,this,[this](double,bool){if(m_active)emit processingStarted();});
     connect(m_preparation,&AudioFilePreparation::processesChanged,this,&FileTranscription::processesChanged);
     connect(m_preparation,&AudioFilePreparation::prepared,this,[this](double d,int){m_duration=d;m_chunks=m_preparation->chunks();startChunk(0);});
     connect(m_preparation,&AudioFilePreparation::chunkReady,this,[this](int i,const QString &wav,double seconds){
@@ -25,6 +26,7 @@ FileTranscription::FileTranscription(RecognizerService *recognizer,QObject *pare
         emit stageChanged(QStringLiteral("WaitingModel"));
         if(!m_recognizer->sessionActive()&&!m_recognizer->beginSession(m_keep)){finish(false,false,false,QStringLiteral("Приложение занято"));return;}
         m_recognizer->transcribe(wav,QDir(m_run->path()).filePath(QStringLiteral("worker-%1").arg(i)),m_prompt);
+        if(m_recognizer->ready())emit stageChanged(QStringLiteral("Распознавание речи"));
     });
     connect(m_preparation,&AudioFilePreparation::failed,this,[this](const QString &m){finish(false,false,false,m);});
     connect(m_preparation,&AudioFilePreparation::cancelled,this,[this](){
@@ -38,7 +40,7 @@ FileTranscription::FileTranscription(RecognizerService *recognizer,QObject *pare
         if(m_recognizer->modelState()==QStringLiteral("Ready"))emit stageChanged(QStringLiteral("Распознавание речи"));
         const double len=m_chunks.at(m_chunk).second-m_chunks.at(m_chunk).first;
         const int percent=qBound(m_lastPercent,int(100.0*(m_doneSeconds+len*p/100.0)/qMax(1.0,m_duration)),99);
-        m_lastPercent=percent;if(m_progressClock.elapsed()>=500||percent==99){m_progressClock.restart();emit progressChanged(percent,QStringLiteral("Чанк %1/%2").arg(m_chunk+1).arg(m_chunks.size()));}
+        m_lastPercent=percent;if(m_progressClock.elapsed()>=500){m_progressClock.restart();emit progressChanged(percent,QStringLiteral("Чанк %1/%2").arg(m_chunk+1).arg(m_chunks.size()));}
     });
     connect(m_recognizer,&RecognizerService::sessionStopped,this,[this](){
         if(!m_active||!m_ending)return;
@@ -101,7 +103,7 @@ void FileTranscription::onChunkResult(bool ok,bool empty,const QString &textPath
     if(!ok){finish(false,false,false,message.isEmpty()?QStringLiteral("Ошибка распознавания, см. журнал"):message);return;}
     if(!empty){
         if(!appendChunk(textPath)||!publish()){finish(false,false,false,QStringLiteral("Не удалось сохранить текст"));return;}
-        m_anyText=true;m_committedEndPercent=qBound(0,int(100.0*m_chunks.at(m_chunk).second/qMax(1.0,m_duration)),99);
+        m_anyText=true;m_committedEndPercent=qBound(0,int(100.0*m_chunks.at(m_chunk).second/qMax(1.0,m_duration)),100);
         emit stageChanged(QStringLiteral("Сохранение текста"));
     }
     m_doneSeconds=m_chunks.at(m_chunk).second;

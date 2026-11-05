@@ -38,6 +38,9 @@
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QFileDialog>
+#include <functional>
+#include "file-transcription.h"
+#include "file-transcription-dialog.h"
 #include <QFormLayout>
 #include <QHBoxLayout>
 #include <QLabel>
@@ -176,7 +179,7 @@ public:
             + QStringLiteral("Новая модель будет использована при следующем распознавании."), this);
         description->setWordWrap(true);
         layout->addWidget(description);
-        if(dictationBusy){QLabel *deferred=new QLabel(QStringLiteral("Изменения применятся после текущей диктовки."),this);deferred->setWordWrap(true);layout->addWidget(deferred);}
+        if(dictationBusy){QLabel *deferred=new QLabel(QStringLiteral("Изменения применятся после завершения текущей операции."),this);deferred->setWordWrap(true);layout->addWidget(deferred);}
 
         QFormLayout *form = new QFormLayout();
         QWidget *modelRow = new QWidget(this);
@@ -478,12 +481,14 @@ public:
             setNotificationsEnabled(enabled);
         });
         m_menu->addSeparator();
+        QAction *transcribeFile=m_menu->addAction(QStringLiteral("Распознать аудио"));
+        connect(transcribeFile,&QAction::triggered,this,[this](){showFileDialog();});
         QAction *settings = m_menu->addAction(QStringLiteral("Настройки..."));
         connect(settings, &QAction::triggered, this, [this]() {
             showSettings();
         });
         QAction *quit = m_menu->addAction(QStringLiteral("Выйти"));
-        connect(quit, &QAction::triggered, qApp, &QCoreApplication::quit);
+        connect(quit, &QAction::triggered, this, [this](){emit quitRequested();});
         m_tray->setContextMenu(m_menu);
         connect(m_tray, &QSystemTrayIcon::activated, this,
                 [this](QSystemTrayIcon::ActivationReason reason) {
@@ -505,6 +510,14 @@ public:
         refreshStatus();
     }
 
+    void configureFileDialog(std::function<bool()> reserve,std::function<void()> release,
+                             std::function<bool(const QString &,const QString &,bool)> start,
+                             std::function<void()> cancel)
+    {m_reserveFileSelection=[this,reserve](){if(m_settings)m_settings->reject();return reserve&&reserve();};m_releaseFileSelection=std::move(release);m_startFile=std::move(start);m_cancelFile=std::move(cancel);}
+    void setFileState(bool allowed,bool busy,bool selectionBlocked=false){m_fileAllowed=allowed;m_fileOperation=busy;m_selectionBlocked=selectionBlocked;if(m_fileDialog){m_fileDialog->setAvailable(allowed);m_fileDialog->setBusy(busy);}refreshStatus();}
+    void setFileProgress(int percent,const QString &detail){if(m_fileDialog)m_fileDialog->setProgress(percent,detail);}
+    void setFileResult(bool ok,bool empty,bool cancelled,const QString &message,const QString &path,int saved){if(m_fileDialog)m_fileDialog->setResult(ok,empty,cancelled,message,path,saved);}
+
     void setRecognizerState(const QString &state,bool keep,const QString &path,const QString &error,bool pending=false)
     { m_modelState=state;m_keep=keep;m_modelName=QFileInfo(path).completeBaseName();m_modelError=error;m_settingsPending=pending;refreshStatus(); }
     void setStage(const QString &stage){m_stage=stage;refreshStatus();}
@@ -512,8 +525,15 @@ public:
     {m_resourceCpu=cpu;m_resourceRam=ram;m_resourceGpu=gpu;refreshStatus();}
 
 private:
+    void showFileDialog()
+    {
+        if(!m_fileAllowed)return;
+        if(!m_fileDialog){m_fileDialog=new FileTranscriptionDialog();m_fileDialog->setAttribute(Qt::WA_DeleteOnClose);m_fileDialog->setCallbacks(m_reserveFileSelection,m_releaseFileSelection,m_startFile,m_cancelFile);connect(m_fileDialog,&QObject::destroyed,this,[this](){m_fileDialog=nullptr;});}
+        m_fileDialog->setBusy(m_fileOperation);m_fileDialog->show();m_fileDialog->raise();m_fileDialog->activateWindow();
+    }
     void showSettings()
     {
+        if(m_selectionBlocked)return;
         if (m_settings) {
             m_settings->show();
             m_settings->raise();
@@ -539,7 +559,7 @@ private:
     void refreshStatus()
     {
         QString label;
-        if(m_transcribing)label=QStringLiteral("Whisper: распознавание");
+        if(m_transcribing)label=m_fileOperation?QStringLiteral("Whisper: распознавание файла"):QStringLiteral("Whisper: распознавание");
         else if(m_active)label=QStringLiteral("Whisper: запись");
         else if(m_keep&&m_modelState==QStringLiteral("Ready"))label=QStringLiteral("Whisper: модель готова — ")+m_modelName;
         else if(m_modelState==QStringLiteral("Loading"))label=QStringLiteral("Whisper: загрузка модели — ")+m_modelName;
@@ -556,7 +576,7 @@ private:
             else if(m_stage==QStringLiteral("Decoding"))stageText=QStringLiteral("Распознавание речи");
             tooltip+=QStringLiteral("\n")+stageText;
         }
-        if(m_settingsPending)tooltip+=QStringLiteral("\nИзменения настроек ожидают завершения диктовки");
+        if(m_settingsPending)tooltip+=QStringLiteral("\nИзменения настроек применятся после завершения операции");
         tooltip+=QStringLiteral("\n────────\nCPU: ")+m_resourceCpu+
                  QStringLiteral("\nRAM: ")+m_resourceRam;
         for(const QString &row:m_resourceGpu)tooltip+=QStringLiteral("\n")+row;
@@ -580,6 +600,7 @@ private:
 
 signals:
     void settingsApplied(const QString &modelPath,bool keep,bool vadEnabled,const QString &vadModelPath);
+    void quitRequested();
 
 private:
     QSystemTrayIcon *m_tray;
@@ -587,9 +608,14 @@ private:
     QAction *m_status;
     QAction *m_notifications;
     SettingsDialog *m_settings = nullptr;
+    FileTranscriptionDialog *m_fileDialog=nullptr;
+    std::function<bool()> m_reserveFileSelection;
+    std::function<void()> m_releaseFileSelection;
+    std::function<bool(const QString &,const QString &,bool)> m_startFile;
+    std::function<void()> m_cancelFile;
     QTimer *m_pulseTimer=nullptr;
     QElapsedTimer m_pulseClock;
-    bool m_active=false,m_transcribing=false,m_keep=false,m_settingsPending=false;
+    bool m_active=false,m_transcribing=false,m_keep=false,m_settingsPending=false,m_fileAllowed=true,m_fileOperation=false,m_selectionBlocked=false;
     QString m_modelState=QStringLiteral("Unloaded"),m_modelName,m_modelError,m_hotkeyText,m_stage;
     QString m_resourceCpu=QStringLiteral("…"),m_resourceRam=QStringLiteral("н/д"),m_lastTooltip;
     QStringList m_resourceGpu{QStringLiteral("GPU: н/д")};
@@ -605,6 +631,7 @@ public:
         : QObject(parent), m_overlay(overlay)
     {
         m_recognizer = new RecognizerService(this);
+        m_fileTranscription = new FileTranscription(m_recognizer,this);
         QSettings recognizerSettings(QStringLiteral("whisper-dictate"), QStringLiteral("whisper-hotkeyd"));
         m_desiredModel=QDir::cleanPath(QFileInfo(modelPath()).absoluteFilePath());
         m_desiredKeep=recognizerSettings.value(QStringLiteral("keepModelInMemory"),false).toBool();
@@ -614,6 +641,8 @@ public:
         m_appliedKeep=m_desiredKeep;m_appliedVad=m_desiredVad;m_appliedVadPath=m_desiredVadPath;
         connect(m_recognizer, &RecognizerService::completed, this,
                 [this](bool ok, bool empty, const QString &, const QString &message) {
+            if(m_state==State::FileTranscribing)return;
+            if(m_state!=State::Transcribing)return;
             if (!ok) { const bool already=m_recognizerErrorNotified;m_recognizerErrorNotified=true;finishFailure(message,already); return; }
             if (empty) { finishEmpty(); return; }
             readResult();
@@ -621,13 +650,29 @@ public:
         connect(m_recognizer,&RecognizerService::stateChanged,this,[this](){
             const QString state=m_recognizer->modelState();
             if(m_state==State::Transcribing&&state==QStringLiteral("Ready"))m_operationStage=m_jobVad?QStringLiteral("PreparingSpeech"):QStringLiteral("Decoding");
+            if(m_state==State::FileTranscribing&&state==QStringLiteral("Ready")){m_operationStage=m_jobVad?QStringLiteral("PreparingSpeech"):QStringLiteral("Decoding");emit operationStageChanged(m_operationStage);QString label=m_jobVad?QStringLiteral("Обработка пауз"):QStringLiteral("Распознавание речи");emit fileProgressChanged(-1,label);}
             if(state==QStringLiteral("Error")&&m_state==State::Recording)m_recordingRecognizerFailed=true;
-            if(state==QStringLiteral("Error")&&!m_recognizerErrorNotified){m_recognizerErrorNotified=true;beep(QStringLiteral("beep_err"));notify(QStringLiteral("Ошибка распознавателя"),m_recognizer->errorMessage());}
+            if(state==QStringLiteral("Error")&&m_state!=State::FileTranscribing&&!m_recognizerErrorNotified){m_recognizerErrorNotified=true;beep(QStringLiteral("beep_err"));notify(QStringLiteral("Ошибка распознавателя"),m_recognizer->errorMessage());}
             else if(state!=QStringLiteral("Error"))m_recognizerErrorNotified=false;
             emit recognizerChanged(state,m_desiredKeep,m_desiredModel,m_recognizer->errorMessage(),m_settingsPending);
             emit operationStageChanged(m_operationStage);
         });
         connect(m_recognizer,&RecognizerService::processesChanged,this,[this](){publishProcessRoots();});
+        connect(m_fileTranscription,&FileTranscription::processesChanged,this,[this](const QList<qint64> &pids){m_filePids=pids;publishProcessRoots();});
+        connect(m_fileTranscription,&FileTranscription::processingStarted,this,[this](){if(m_state==State::FileTranscribing){beep(QStringLiteral("beep_start"));logMsg(QStringLiteral("началось распознавание аудиофайла"));notify(QStringLiteral("Распознавание файла…"),m_fileSource);}});
+        connect(m_fileTranscription,&FileTranscription::stageChanged,this,[this](const QString &stage){if(m_state==State::FileTranscribing){m_operationStage=stage;emit operationStageChanged(stage);QString label=stage;if(stage==QStringLiteral("WaitingModel"))label=QStringLiteral("Ожидание модели");else if(stage==QStringLiteral("PreparingSpeech"))label=QStringLiteral("Обработка пауз");else if(stage==QStringLiteral("Decoding"))label=QStringLiteral("Распознавание речи");emit fileProgressChanged(-1,label);}});
+        connect(m_fileTranscription,&FileTranscription::progressChanged,this,[this](int percent,const QString &detail){emit fileProgressChanged(percent,detail);});
+        connect(m_fileTranscription,&FileTranscription::finished,this,[this](bool ok,bool empty,bool cancelled,const QString &message,const QString &path,int saved){
+            if(m_state!=State::FileTranscribing)return;
+            const QString finalMessage=message;
+            m_state=State::Idle;m_operationStage.clear();m_fileSelectionActive=false;if(!m_quitting)applyDesiredSettings();setOverlay();
+            emit fileStateChanged(true,false,false);emit fileFinished(ok,empty,cancelled,finalMessage,path,saved);
+            if(ok&&empty){beep(QStringLiteral("beep_err"));notify(QStringLiteral("Ничего не распознано"),QStringLiteral("Исходный TXT оставлен без изменений"));}
+            else if(ok){beep(QStringLiteral("beep_stop"));logMsg(QStringLiteral("файл распознан: ")+m_fileSource+QStringLiteral(" -> ")+path);notify(QStringLiteral("Готово"),path);}
+            else if(cancelled){QString body=QStringLiteral("Распознавание отменено");if(saved>0)body+=QStringLiteral("\nСохранена часть: %1%\n%2").arg(saved).arg(path);notify(QStringLiteral("Распознавание отменено"),body);}
+            else {beep(QStringLiteral("beep_err"));logMsg(QStringLiteral("ОШИБКА распознавания файла: ")+finalMessage);QString body=finalMessage;if(saved>0)body+=QStringLiteral("\nСохранена часть: %1%\n%2").arg(saved).arg(path);notify(QStringLiteral("Ошибка распознавания"),body);}
+            if(m_quitting)emit quitReady();
+        });
         connect(m_recognizer,&RecognizerService::progressReceived,this,[this](int){
             if(m_state==State::Transcribing&&m_jobVad){m_operationStage=QStringLiteral("Decoding");emit operationStageChanged(m_operationStage);}
         });
@@ -689,7 +734,7 @@ public:
     void applySettings(const QString &model,bool keep,bool vad,const QString &vadPath)
     {
         m_desiredModel=model;m_desiredKeep=keep;m_desiredVad=vad;m_desiredVadPath=vadPath;
-        if(m_state==State::Idle){m_settingsPending=true;applyDesiredSettings();}
+        if(m_state==State::Idle&&!m_fileSelectionActive){m_settingsPending=true;applyDesiredSettings();}
         else m_settingsPending=true;
         emit busyChanged(m_state!=State::Idle,m_state==State::Transcribing);
         emit recognizerChanged(m_recognizer->modelState(),m_desiredKeep,m_desiredModel,m_recognizer->errorMessage(),m_settingsPending);
@@ -703,6 +748,7 @@ public:
     // Вызывается по нажатию горячей клавиши: начать/остановить диктовку.
     void toggle()
     {
+        if(m_fileSelectionActive||m_state==State::FileTranscribing)return;
         switch (m_state) {
         case State::Idle:
             startRecording();
@@ -713,8 +759,25 @@ public:
         case State::Transcribing:
             // распознавание уже идёт — игнорируем повторное нажатие
             break;
+        case State::FileTranscribing:
+            break;
         }
     }
+
+    bool beginFileSelection(){if(m_state!=State::Idle||m_fileSelectionActive)return false;m_fileSelectionActive=true;emit fileStateChanged(true,false,true);return true;}
+    void endFileSelection(){if(!m_fileSelectionActive)return;m_fileSelectionActive=false;if(m_state==State::Idle)applyDesiredSettings();emit fileStateChanged(m_state==State::Idle,false,false);}
+    bool startFileTranscription(const QString &source,const QString &destination,bool overwriteConfirmed)
+    {
+        if(m_state!=State::Idle||!m_fileSelectionActive||m_recognizer->requestActive())return false;
+        m_fileSource=source;m_jobModel=m_appliedModel;m_jobKeep=m_appliedKeep;m_jobVad=m_appliedVad;
+        m_fileSelectionActive=false;m_state=State::FileTranscribing;m_operationStage=QStringLiteral("Проверка файла");
+        emit fileStateChanged(true,true,false);setOverlay();
+        const bool started=m_fileTranscription->start(source,destination,m_jobKeep,hotwordPrompt(),overwriteConfirmed);
+        if(!started&&m_state==State::FileTranscribing){m_state=State::Idle;m_operationStage.clear();applyDesiredSettings();setOverlay();emit fileStateChanged(true,false,false);}
+        return started||m_state==State::Idle;
+    }
+    void cancelFileTranscription(){if(m_state==State::FileTranscribing)m_fileTranscription->cancel();}
+    void requestQuit(){if(m_fileSelectionActive)return;if(m_state==State::FileTranscribing){m_quitting=true;m_fileTranscription->cancel();return;}emit quitReady();}
 
 signals:
     // Оверлей слушает напрямую через состояние.
@@ -722,9 +785,13 @@ signals:
     void recognizerChanged(const QString &state,bool keep,const QString &model,const QString &error,bool settingsPending);
     void operationStageChanged(const QString &stage);
     void processRootsChanged(const QList<qint64> &pids);
+    void fileStateChanged(bool allowed,bool busy,bool selectionBlocked);
+    void fileProgressChanged(int percent,const QString &detail);
+    void fileFinished(bool ok,bool empty,bool cancelled,const QString &message,const QString &path,int committedPercent);
+    void quitReady();
 
 private:
-    enum class State { Idle, Recording, Transcribing };
+    enum class State { Idle, Recording, Transcribing, FileTranscribing };
 
     void applyDesiredSettings()
     {
@@ -739,7 +806,7 @@ private:
     void setOverlay()
     {
         const bool active = m_state != State::Idle;
-        const bool tr = m_state == State::Transcribing;
+        const bool tr = m_state == State::Transcribing || m_state == State::FileTranscribing;
         m_overlay->setDisplay(tr);
         m_overlay->setVisible(active);
         emit busyChanged(active, tr);
@@ -755,6 +822,7 @@ private:
         const qint64 ffmpeg=m_ffmpeg?m_ffmpeg->processId():0;
         const qint64 parec=m_parec?m_parec->processId():0;
         for(qint64 pid:{worker,ffmpeg,parec})if(pid>0&&!pids.contains(pid))pids.append(pid);
+        for(qint64 pid:m_filePids)if(pid>0&&!pids.contains(pid))pids.append(pid);
         emit processRootsChanged(pids);
     }
 
@@ -1022,10 +1090,11 @@ private:
 
     OverlayWidget *m_overlay = nullptr;
     RecognizerService *m_recognizer = nullptr;
+    FileTranscription *m_fileTranscription=nullptr;
     QString m_desiredModel,m_desiredVadPath;
     QString m_appliedModel,m_jobModel;
     QString m_appliedVadPath;
-    bool m_desiredKeep=false,m_desiredVad=false,m_settingsPending=false;
+    bool m_desiredKeep=false,m_desiredVad=false,m_settingsPending=false,m_fileSelectionActive=false,m_quitting=false;
     bool m_appliedKeep=false,m_appliedVad=false;
     bool m_jobKeep=false,m_jobVad=false;
     bool m_recognizerErrorNotified=false;
@@ -1040,6 +1109,8 @@ private:
     QString m_runDir;
     QString m_audioPath;
     QString m_outputPath;
+    QString m_fileSource;
+    QList<qint64> m_filePids;
 };
 
 // --- main ---------------------------------------------------------------
@@ -1073,13 +1144,24 @@ int main(int argc, char **argv)
     DictationController controller(&overlay);
 
     QObject::connect(action, &QAction::triggered, &controller, &DictationController::toggle);
+    QObject::connect(&tray,&TrayIndicator::quitRequested,&controller,&DictationController::requestQuit);
+    QObject::connect(&controller,&DictationController::quitReady,&app,&QCoreApplication::quit);
+    tray.configureFileDialog([&controller](){return controller.beginFileSelection();},
+                             [&controller](){controller.endFileSelection();},
+                             [&controller](const QString &src,const QString &dst,bool confirmed){return controller.startFileTranscription(src,dst,confirmed);},
+                             [&controller](){controller.cancelFileTranscription();});
     QObject::connect(&tray,&TrayIndicator::settingsApplied,&controller,&DictationController::applySettings);
     QObject::connect(&controller, &DictationController::busyChanged,
                      &tray, [&tray](bool active, bool transcribing) {
                          tray.setState(active, transcribing);
+                         if(active&&!transcribing)tray.setFileState(false,false,false);
+                         else if(!active)tray.setFileState(true,false,false);
                      });
     QObject::connect(&controller,&DictationController::recognizerChanged,&tray,&TrayIndicator::setRecognizerState);
     QObject::connect(&controller,&DictationController::operationStageChanged,&tray,&TrayIndicator::setStage);
+    QObject::connect(&controller,&DictationController::fileStateChanged,&tray,&TrayIndicator::setFileState);
+    QObject::connect(&controller,&DictationController::fileProgressChanged,&tray,&TrayIndicator::setFileProgress);
+    QObject::connect(&controller,&DictationController::fileFinished,&tray,&TrayIndicator::setFileResult);
     ResourceMonitor resources;
     QObject::connect(&controller,&DictationController::processRootsChanged,&resources,&ResourceMonitor::setProcesses);
     QObject::connect(&controller,&DictationController::busyChanged,&resources,&ResourceMonitor::setBusy);

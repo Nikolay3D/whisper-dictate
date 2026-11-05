@@ -85,7 +85,7 @@ void AudioFilePreparation::processFinished(int code, QProcess::ExitStatus status
     m_stderr+=QString::fromLocal8Bit(finished->readAllStandardError());
     finished->deleteLater(); emit processesChanged({});
     if(m_cancelRequested){finishCancelled();return;}
-    if(status!=QProcess::NormalExit||code!=0){finishFailure(m_task==Task::Probe?QStringLiteral("Не удалось прочитать аудиофайл"):QStringLiteral("Ошибка подготовки аудио, см. журнал"));return;}
+    if(status!=QProcess::NormalExit||code!=0){if(!m_stderr.trimmed().isEmpty())qWarning().noquote()<<QStringLiteral("[file preparation] ")+m_stderr.trimmed();finishFailure(m_task==Task::Probe?QStringLiteral("Не удалось прочитать аудиофайл"):QStringLiteral("Ошибка подготовки аудио, см. журнал"));return;}
     if(m_task==Task::Probe){
         QJsonParseError pe;const auto doc=QJsonDocument::fromJson(stdoutData,&pe);
         const auto streams=doc.object().value(QStringLiteral("streams")).toArray();
@@ -95,6 +95,7 @@ void AudioFilePreparation::processFinished(int code, QProcess::ExitStatus status
         const qint64 required=qint64(qCeil(32000.0*qMin(d,1200.0)*1.2))+1048576;
         QStorageInfo storage(m_runDirectory);
         if(!storage.isValid()||storage.bytesAvailable()<required){finishFailure(QStringLiteral("Нет места во временном каталоге: нужно %1 МиБ").arg(qCeil(required/1048576.0)));return;}
+        emit validated(m_duration,m_duration>900.0);
         if(d>900.0)startSilenceScan();else buildPlan();
         return;
     }

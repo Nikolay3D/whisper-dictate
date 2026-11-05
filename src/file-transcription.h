@@ -22,6 +22,7 @@ public:
     int committedPercent() const;
 
 signals:
+    void processingStarted();
     void stageChanged(const QString &stage);
     void progressChanged(int percent, const QString &detail);
     void processesChanged(const QList<qint64> &pids);
