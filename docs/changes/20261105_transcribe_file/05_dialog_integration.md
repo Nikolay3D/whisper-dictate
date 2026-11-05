@@ -1,15 +1,19 @@
 # Шаг 05: окно «Распознать аудио» и интеграция с треем
 
-**Версия:** 1.0.0 · **Дата:** 2026-11-05 · **Статус документа:** актуально
+**Версия:** 1.0.1 · **Дата:** 2026-11-05 · **Статус документа:** актуально
 
 Статус шага: `pending`. Цель: выполнить пользовательский сценарий в одном окне.
 Требования: [контракт](01_contract.md), §1–3, §7–9.
 
 ## Scope и предусловия
 
-Только `src/file-transcription-dialog.h`, `src/file-transcription-dialog.cpp`,
-`src/whisper-hotkeyd.cpp`, `src/tests/file-dialog-test.cpp`, `src/CMakeLists.txt`
-и отчёт шага. Шаг 04 принят и закоммичен. Прочитать AGENTS.md, docs/00, 01, 03,
+`src/file-transcription-dialog.h`, `src/file-transcription-dialog.cpp`,
+`src/whisper-hotkeyd.cpp`, `src/file-transcription.{h,cpp}`,
+`src/audio-file-preparation.{h,cpp}`, `src/tests/file-dialog-test.cpp`,
+`src/CMakeLists.txt` и отчёт шага. Добавленные изменения pipeline ограничены
+сигналами стадии/принятия и частотой progress для интеграции UI; не менять
+алгоритм распознавания, нарезки и публикации шага 04. Шаг 04 принят и
+закоммичен. Прочитать AGENTS.md, docs/00, 01, 03,
 04, 05, индекс, контракт. Общий workspace; не откатывать чужие правки, Git запрещён.
 
 ## Действия и запреты
