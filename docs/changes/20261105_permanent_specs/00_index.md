@@ -1,6 +1,6 @@
 # Перевод спецификаций whisper-dictate в постоянную документацию
 
-Статус: ready.
+Статус: completed.
 Цель: сохранить проверенные контракты реализованных функций как постоянные документы проекта и оформить единственный нереализованный сценарий как отдельный черновик.
 Scope: `AGENTS.md`, `README.md`, `docs/00_spec_rules.md`–`docs/08_changelog.md`, draft распознавания файла, старый каталог `specs/` и отчёты этой миграции.
 Non-scope: изменение кода и поведения программы; реализация сценария распознавания файла; удаление проектных/исторических заметок вне `specs/`.
@@ -13,7 +13,7 @@ Non-scope: изменение кода и поведения программы;
 | --- | --- | --- | --- | --- | --- |
 | 01 | 01_permanent_docs.md | none | accepted | reports/01_attempt_01.md, reports/01_review_01.md, reports/01_attempt_02.md, reports/01_review_02.md | `32aa662` |
 | 02 | 02_migrate_backlog.md | 01 | accepted | reports/02_attempt_01.md, reports/02_review_01.md | `59f0ff0` |
-| 03 | 03_final_acceptance.md | 01, 02 | in_progress | none | none |
+| 03 | 03_final_acceptance.md | 01, 02 | accepted | reports/03_attempt_01.md, reports/03_attempt_02.md, reports/03_review_02.md | `8cbe43d` |
 
 ## Внедрение / принятые решения
 
@@ -21,6 +21,7 @@ Non-scope: изменение кода и поведения программы;
 
 ## Завершение
 
-Итоговая приёмка: шаг 03.
-Постоянные документы: `docs/00_spec_rules.md`–`docs/08_speech_processing.md`.
+Итоговая приёмка: `reports/03_review_02.md` — ACCEPTED.
+Постоянные документы: `docs/00_spec_rules.md`–`docs/08_changelog.md`; шаги 01/02/03 приняты коммитами `32aa662`, `59f0ff0`, `8cbe43d`.
 Неблокирующие ограничения: Plasma/Wayland визуальная проверка, сравнение метрик с системным монитором и качество VAD по размеченному набору остаются явно непроверенными.
+Очистка: после этого завершённого индекса временный каталог миграции удаляется отдельным commit; отчёты и evidence остаются в истории Git.
