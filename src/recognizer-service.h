@@ -16,6 +16,11 @@ public:
                        const QString &vadModelPath);
     void transcribe(const QString &audioPath, const QString &outputBase,
                     const QString &prompt);
+    bool beginSession(bool keepWorker);
+    void endSession();
+    void cancelSession();
+    bool sessionActive() const { return m_sessionActive; }
+    bool requestActive() const { return m_pending || m_jobActive; }
     QString modelState() const { return m_modelState; }
     QString errorMessage() const { return m_error; }
     bool ready() const { return m_ready; }
@@ -26,6 +31,7 @@ signals:
     void completed(bool ok, bool empty, const QString &textPath, const QString &message);
     void processesChanged(const QList<qint64> &pids);
     void progressReceived(int percent);
+    void sessionStopped();
 
 private:
     void startWorker();
@@ -44,6 +50,7 @@ private:
     bool m_jobActive = false;
     bool m_restartAfterExit = false;
     bool m_terminateSent = false;
+    bool m_sessionActive = false, m_sessionKeep = false, m_sessionEnding = false;
     quint64 m_generation = 0;
     QString m_requestId;
     QElapsedTimer m_jobTimer;

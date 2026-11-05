@@ -74,7 +74,10 @@ void RecognizerService::startWorker()
         m_terminateSent=false;
         if (m_expectedExit) { m_expectedExit=false; m_ready=false; m_modelState=m_error.isEmpty()?QStringLiteral("Unloaded"):QStringLiteral("Error"); emit stateChanged();
             const bool restart=m_restartAfterExit;m_restartAfterExit=false;
-            if (restart) startWorker();
+            if (restart || m_pending) startWorker();
+            else if (m_sessionEnding) {
+                m_sessionEnding=false; m_sessionActive=false; emit sessionStopped();
+            }
             return;
         }
         m_terminal=false;
@@ -159,7 +162,15 @@ void RecognizerService::readMessages()
             qInfo().noquote()<<QStringLiteral("Recognizer result: generation=%1 elapsedMs=%2 status=%3")
                                   .arg(m_generation).arg(m_jobTimer.elapsed()).arg(status);
             emit completed(true,empty,o.value("textPath").toString(),QString());
-            if(!m_keep) { m_ready=false; m_modelState=QStringLiteral("Unloading"); m_expectedExit=true; send({{"protocol",1},{"type","shutdown"}}); }
+            if(!m_keep && !(m_sessionActive && m_sessionKeep)) {
+                if (m_sessionActive) {
+                    // A non-resident worker remains loaded until endSession().
+                    m_sessionKeep=false;
+                } else {
+                    m_ready=false; m_modelState=QStringLiteral("Unloading"); m_expectedExit=true;
+                    send({{"protocol",1},{"type","shutdown"}});
+                }
+            }
             emit stateChanged();
         } else if(type==QStringLiteral("progress")) {
             const QJsonValue id=o.value("requestId"),percent=o.value("percent");
@@ -173,7 +184,7 @@ void RecognizerService::readMessages()
 
 void RecognizerService::transcribe(const QString &audioPath,const QString &outputBase,const QString &prompt)
 {
-    if(m_pending) { emit completed(false,false,QString(),QStringLiteral("Приложение занято")); return; }
+    if(m_pending||m_jobActive||m_sessionEnding) { emit completed(false,false,QString(),QStringLiteral("Приложение занято")); return; }
     m_audioPath=audioPath; m_outputBase=outputBase; m_prompt=prompt; m_pending=true;
     if(m_ready) { readMessages();
         m_requestId=QUuid::createUuid().toString(QUuid::WithoutBraces);m_terminal=false;
@@ -183,6 +194,63 @@ void RecognizerService::transcribe(const QString &audioPath,const QString &outpu
         m_pending=false;m_jobActive=true;m_jobTimer.start();m_timeout->start(qMax(120000,int(QFileInfo(audioPath).size()/32000.0*10000.0))); return;
     }
     if(!m_process) startWorker();
+}
+
+bool RecognizerService::beginSession(bool keepWorker)
+{
+    if (m_sessionActive || m_pending || m_jobActive) return false;
+    m_sessionActive=true;
+    m_sessionKeep=keepWorker;
+    m_sessionEnding=false;
+    return true;
+}
+
+void RecognizerService::endSession()
+{
+    if (!m_sessionActive || m_sessionEnding) return;
+    if (m_pending || m_jobActive) return;
+    m_sessionEnding=true;
+    if (m_sessionKeep || !m_process) {
+        m_sessionEnding=false;
+        m_sessionActive=false;
+        if (!m_sessionKeep) { m_ready=false; m_modelState=QStringLiteral("Unloaded"); }
+        emit stateChanged();
+        emit sessionStopped();
+        return;
+    }
+    m_ready=false; m_modelState=QStringLiteral("Unloading"); m_expectedExit=true;
+    m_restartAfterExit=false;
+    emit stateChanged();
+    if (m_process->state()!=QProcess::NotRunning) {
+        send({{"protocol",1},{"type","shutdown"}});
+        m_shutdownTimer->start(3000);
+    } else {
+        m_process->deleteLater(); m_process=nullptr;
+        m_sessionEnding=false; m_sessionActive=false;
+        emit sessionStopped();
+    }
+}
+
+void RecognizerService::cancelSession()
+{
+    if (!m_sessionActive) return;
+    m_sessionEnding=true;
+    m_pending=false;
+    if (m_jobActive && !m_terminal) {
+        m_terminal=true; m_jobActive=false; m_timeout->stop();
+        emit completed(false,false,QString(),QStringLiteral("Распознавание отменено"));
+    }
+    if (!m_process || m_process->state()==QProcess::NotRunning) {
+        m_sessionKeep=false;
+        m_sessionEnding=false;
+        endSession();
+        return;
+    }
+    m_ready=false; m_modelState=QStringLiteral("Unloading");
+    m_expectedExit=true; m_restartAfterExit=false;
+    emit stateChanged();
+    m_process->kill();
+    m_shutdownTimer->start(3000);
 }
 
 void RecognizerService::fail(const QString &message,bool preserveContext)
