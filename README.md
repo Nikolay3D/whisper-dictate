@@ -7,17 +7,26 @@
 освобождается после задания. Звук открывается только во время записи. Аудио и текст
 обрабатываются локально.
 
-`kit/whisper-dictate` остаётся отдельным прежним сценарием записи и запуска `whisper-cli`.
+ПКМ по трею → «Распознать аудио» открывает отдельное окно для распознавания
+локального файла. TXT сохраняется рядом с исходником под тем же базовым именем;
+этот сценарий использует общий worker и не меняет clipboard, историю или архив.
+Ручная Plasma Wayland и реальная речевая приёмка этой функции пока не выполнена.
+
+`kit/whisper-dictate` остаётся отдельным сценарием записи и запуска `whisper-cli`.
 Настройки демона на него не распространяются.
 
 ## Структура
 
 - `kit/` — установщик, самостоятельный скрипт диктовки, звуки и инструкция.
-- `src/whisper-hotkeyd.cpp` — горячая клавиша, запись, архив, буфер обмена и интерфейс.
+- `src/whisper-hotkeyd.cpp` — горячая клавиша, запись, файловая операция, трей и интерфейс.
 - `src/recognizer-service.{h,cpp}` — асинхронное управление worker и JSON-протокол.
+- `src/audio-file-preparation.{h,cpp}` и `src/file-transcription.{h,cpp}` — проверка/чанки аудио и атомарное сохранение результата.
+- `src/file-transcription-dialog.{h,cpp}` — окно файлового сценария.
 - `src/recognizer-worker.{h,cpp}` — PCM WAV, Whisper и Silero VAD через C API `libwhisper`.
 - `src/resource-monitor.{h,cpp}` — CPU/RAM/GPU-снимки собственных процессов для подсказки трея.
-- `docs/` — постоянные требования/архитектура и активные изменения. Основные документы начинаются в [`docs/01_index.md`](docs/01_index.md); будущее распознавание файла сохранено как [draft-фича](docs/changes/20261105_transcribe_file/00_index.md).
+- `docs/` — постоянные требования/архитектура и активные изменения. Основные
+  документы начинаются в [`docs/01_index.md`](docs/01_index.md); сценарий файла
+  описан в [`docs/09_audio_transcription.md`](docs/09_audio_transcription.md).
 
 ## Сборка
 
@@ -27,6 +36,7 @@
 ```sh
 cmake -S src -B src/build -DCMAKE_BUILD_TYPE=Release
 cmake --build src/build
+ctest --test-dir src/build --output-on-failure --no-tests=error
 install -m755 src/build/whisper-hotkeyd "$HOME/.local/bin/"
 ```
 

@@ -27,6 +27,9 @@ whisper-dictate/
 │   ├── recognizer-service.{h,cpp} — асинхронный процесс и JSON-lines протокол
 │   ├── recognizer-worker.{h,cpp}  — C API libwhisper, WAV PCM и Silero VAD
 │   ├── resource-monitor.{h,cpp} — метрики собственных процессов через /proc
+│   ├── audio-file-preparation.{h,cpp} — ffprobe/ffmpeg и план чанков файла
+│   ├── file-transcription.{h,cpp} — общий worker-сеанс и атомарный UTF-8 TXT
+│   ├── file-transcription-dialog.{h,cpp} — окно «Распознать аудио»
 │   ├── CMakeLists.txt       — сборка demoна, цель `whisper-hotkeyd`
 │   └── whisper-hotkeyd.desktop — автозапуск (копируется в ~/.config/autostart)
 ├── LICENSE                — MIT (собственный код)
@@ -38,6 +41,8 @@ whisper-dictate/
 
 - **Статус диктовки** хранится в `DictationController`; состояние worker отслеживается
   отдельно в `RecognizerService`. Не связывать их с pid/state-файлами старого скрипта.
+- Файловая операция использует отдельное состояние `FileTranscribing` и тот же
+  `RecognizerService`; результат не меняет clipboard/history/archive диктовки.
 - **Ограничение записи**: `MAX_RECORD_SECONDS=${WHISPER_MAX_SECONDS:-300}` — автопрерывание записи.
 - **Модель Whisper** по умолчанию: `~/.local/share/whisper/models/ggml-large-v3-turbo-q8_0.bin`.
   Демон читает выбранный путь из QSettings и использует `libwhisper`; standalone kit-script
@@ -50,6 +55,7 @@ whisper-dictate/
 ```sh
 # Сборка демона
 cmake -B src/build -DCMAKE_BUILD_TYPE=Release && cmake --build src/build
+ctest --test-dir src/build --output-on-failure --no-tests=error
 
 # Развернуть себе локально
 install -m755 src/build/whisper-hotkeyd "$HOME/.local/bin/"
@@ -59,8 +65,11 @@ cp kit/whisper-dictate "$HOME/.local/bin/"   # chmod +x
 bash -n kit/whisper-dictate kit/install.sh kit/uninstall.sh
 ```
 
-Про «тестов»: автотестов нет. Ручной смоук-цикл: запустить `~/.local/bin/whisper-dictate`,
-подождать ~1 с, запустить ещё раз (стоп/распознавание), убедиться, что в
+CTest содержит fake-worker/session, синтетическую подготовку аудио, файловый
+pipeline и offscreen UI (`ctest --test-dir src/build --output-on-failure`). Эти
+проверки не используют реальную модель и не заменяют ручную KDE/речевую приёмку.
+Ручной смоук-цикл диктовки: запустить `~/.local/bin/whisper-dictate`, подождать
+~1 с, запустить ещё раз (стоп/распознавание), убедиться, что в
 `~/.local/share/whisper/tmp/log` появились `запись началась` → `запись остановлена, распознаю...`
 → `готово: ...` (или `ничего не распознано`), и в `tmp/state` вернулось `idle`.
 

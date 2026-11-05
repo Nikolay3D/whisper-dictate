@@ -1,11 +1,11 @@
 # Распознаватель и жизненный цикл диктовки
 
-**Версия:** 1.0.0 · **Дата:** 2026-11-05 · **Статус:** актуально
+**Версия:** 1.1.0 · **Дата:** 2026-11-05 · **Статус:** актуально
 
 ## Назначение и границы
 
 Документ владеет поведением основной диктовки: состояниями, записью, настройками
-модели Whisper, архитектурой общего распознавателя и daemon-worker протоколом.
+модели Whisper, архитектурой общего распознавателя, его сессиями и daemon-worker протоколом.
 Состояниями tray icon владеет [документ трея](05_tray.md), фильтрацией пауз —
 [документ обработки речи](06_speech_processing.md).
 
@@ -14,11 +14,12 @@
 | Факт | Источник | Подтверждение |
 | --- | --- | --- |
 | `whisper-hotkeyd` регистрирует глобальную клавишу через KGlobalAccel, записывает PCM 16 kHz mono через `parec` и `ffmpeg`, архивирует оригинал и управляет clipboard/уведомлениями. | `src/whisper-hotkeyd.cpp` | Статически сверено; ранее установленный daemon запущен локально 2026-11-05 |
-| Операция диктовки имеет `Idle`, `Recording`, `Transcribing`; запись ограничена 300 с (`WHISPER_MAX_SECONDS` конфигурируется в старом kit-script отдельно). | `src/whisper-hotkeyd.cpp`; `AGENTS.md` | Статически сверено |
+| Контроллер различает `Idle`, `Recording`, `Transcribing` и `FileTranscribing`; ограничение 300 с относится только к записи. | `DictationController` в `src/whisper-hotkeyd.cpp` | Статически сверено; файловый сценарий не использует лимит записи |
 | Тот же бинарник запускается с `--recognizer-worker`; демон владеет асинхронным `QProcess` через `RecognizerService`, worker использует C API системной `libwhisper`. | `src/recognizer-service.*`, `src/recognizer-worker.*`, `src/CMakeLists.txt` | Статически сверено; сборка Release прошла 2026-11-04 |
 | Настройки QSettings: `modelPath`, `keepModelInMemory=false`, `vadEnabled=false`, `vadModelPath` по умолчанию указывает на Silero 6.2.0. | `SettingsDialog`, `DictationController` в `src/whisper-hotkeyd.cpp` | Статически сверено |
 | При keep=false worker загружает модель на задание и выходит после него; при keep=true контексты Whisper и включённого VAD остаются в worker до выключения режима/выхода. | `RecognizerService` и `recognizer-worker.cpp` | Статически сверено; загрузка и локальный распознавательный smoke test выполнялись на этой машине |
 | Worker принимает PCM WAV 16 kHz mono s16le; результат записывает в `outputBase.txt`. Используются `language=ru`, prompt горячих слов и потоки системы. | `recognizer-worker.cpp`, `DictationController` | Статически сверено; runtime на тестовом WAV завершился `status=ok` |
+| FileTranscription может держать одну сервисную сессию через последовательные чанки. При `keep=false` worker завершается только на `endSession`; при `keep=true` готовый worker сохраняется. Поля JSON protocol v1 не меняются. | `RecognizerService::beginSession/endSession`, `src/file-transcription.cpp` | Fake-worker CTest подтвердил два запроса и один PID в обоих keep-режимах |
 
 Настройка `keepModelInMemory` экономит время повторной загрузки, но увеличивает
 использование памяти. GPU намеренно выключен в worker; время полного распознавания
@@ -108,7 +109,7 @@ beam search, `best_of=5`, `beam_size=5`, `translate=false`, `detect_language=fal
 - `OperationState` (`Idle`, `Recording`, `Transcribing`) независим от
   `ModelState` (`Unloaded`, `Loading`, `Ready`, `Unloading`, `Error`).
 - `desiredConfig` — последнее сохранённое, `appliedConfig` — применённое,
-  `jobConfig` — неизменяемый снимок на старте записи. Текущее задание не меняет
+  `jobConfig` — неизменяемый снимок на старте записи или файловой операции. Текущее задание не меняет
   backend из-за сохранения настроек; после любого исхода применяется последнее
   desired состояние.
 - Нормализованная конфигурация сравнивается по абсолютному очищенному пути
@@ -127,6 +128,14 @@ beam search, `best_of=5`, `beam_size=5`, `translate=false`, `detect_language=fal
   результата; нормальный выход после shutdown — `Unloaded`, не `Error`.
   Неожиданный выход до terminal ответа — ошибка даже с exit code 0. При keep=true
   Whisper и включённый VAD остаются готовыми до смены настроек или выхода.
+- FileTranscription открывает сервисную сессию на первое распознавание чанка.
+  Между чанками запросы выполняются последовательно в том же worker, включая
+  `keep=false`; `endSession()` освобождает worker только после последнего чанка.
+  Обычный вызов `transcribe()` без сессии сохраняет прежний lifecycle диктовки.
+- При отмене файлового задания активный worker завершается и `RecognizerService`
+  сообщает `sessionStopped` после `finished`; только затем pipeline очищает RUN и
+  возвращается в Idle. Для `keep=true` отмена отзывает worker и допускает одну
+  фоновую загрузку после применения отложенных настроек.
 - При выходе запретить новые задания и применение отложенных настроек. Worker
   получает shutdown; через 3 с terminate и ещё через 2 с kill. Таймауты загрузки
   и задания приводят к kill непригодного worker; новый запускается только после

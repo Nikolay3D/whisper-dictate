@@ -1,6 +1,6 @@
 # Границы документации и источники
 
-**Версия:** 1.0.0 · **Дата:** 2026-11-05 · **Статус:** актуально
+**Версия:** 1.1.0 · **Дата:** 2026-11-05 · **Статус:** актуально
 
 Workflow принадлежит [правилам](00_spec_rules.md), навигация —
 [индексу](01_index.md). Этот документ определяет единственного владельца каждого
@@ -29,11 +29,12 @@ evidence.
 | Security-условия и решения | `docs/03_security.md` | Код/конфигурация и явное решение пользователя |
 | Архитектура, запись, модель, настройки и протокол | `docs/04_recognizer.md` | `src/whisper-hotkeyd.cpp`, `src/recognizer-service.*`, `src/recognizer-worker.*`, `src/CMakeLists.txt` |
 | Tray icon, состояния и ресурсные показатели | `docs/05_tray.md` | `TrayIndicator` в `src/whisper-hotkeyd.cpp`, `src/resource-monitor.*` |
-| Silero VAD и подготовка аудио | `docs/06_speech_processing.md` | `speechPcm()` в `src/recognizer-worker.cpp`, настройки в `src/whisper-hotkeyd.cpp`, install script |
+| Silero VAD и подготовка PCM для диктовки | `docs/06_speech_processing.md` | `speechPcm()` в `src/recognizer-worker.cpp`, настройки в `src/whisper-hotkeyd.cpp`, install script |
+| UX и фактическая реализация распознавания локальных файлов | `docs/09_audio_transcription.md` | `src/audio-file-preparation.*`, `src/file-transcription.*`, `src/file-transcription-dialog.*`, controller |
 | Ограничения и непроверенные свойства | `docs/07_quality_register.md` | Evidence из review и runtime-проверок |
 | История документирования | `docs/08_changelog.md` | Принятые commits и постоянные документы |
 | Сборка/установка и пользовательская инструкция | `README.md`, `src/README.md`, `kit/README.md` | Соответствующие скрипты, CMake, desktop entry |
-| Предложение распознавания файла (не реализовано) | [`docs/changes/20261105_transcribe_file/`](changes/20261105_transcribe_file/00_index.md) | Draft-контракт; не считать действующим интерфейсом |
+| Детальные отчёты и pending acceptance файлового сценария | [`docs/changes/20261105_transcribe_file/`](changes/20261105_transcribe_file/00_index.md) | Attempt/review evidence и оставшиеся runtime-проверки |
 
 Не создавать пустые владельцы DB/API/web/firmware: эти подсистемы к проекту не
 относятся. Смежные документы ссылаются на владельца вместо дублирования его
