@@ -9,7 +9,7 @@
 
 ## Разрешённые изменения
 
-- `docs/01_index.md`, `docs/02_documentation_structure.md`, `docs/07_quality_register.md`, `docs/08_changelog.md`, `README.md`, если найдены конкретные несогласованности.
+- `AGENTS.md`, `README.md`, `docs/01_index.md`, `docs/02_documentation_structure.md`, `docs/07_quality_register.md`, `docs/08_changelog.md`, если найдены конкретные несогласованности с текущими исходниками/коммитами.
 - `docs/changes/20261105_permanent_specs/00_index.md` только для отметки шага 03 `in_progress`; SHA шага 03 и `completed` не записывать до последующего bookkeeping commit.
 - `docs/changes/20261105_permanent_specs/reports/03_attempt_01.md`.
 - Утверждение итогового review `reports/03_review_01.md` выполняет оркестратор.
@@ -18,8 +18,9 @@
 
 1. Проверить полноту владельцев и links между постоянными docs, README и draft backlog; проверить, что старой папки `specs/` нет и информация из неё перенесена.
 2. Проверить version/date/status и отсутствие placeholders в постоянных документах; проверить, что риск и непроверенные runtime-критерии не записаны как PASS.
-3. Сверить утверждения финального changelog и draft статуса с Git commits и наличием/отсутствием file-transcription кода.
-4. Запустить заданные статические проверки документации и сохранить fixed attempt; не запускать новые runtime проверки.
+3. Проверить актуальность TODO из `AGENTS.md` и installation statements в `README.md` и реестре качества по текущим `kit/install.sh` и Git commit; устранить точно подтверждённое противоречие в этих docs.
+4. Сверить утверждения финального changelog и draft статуса с Git commits и наличием/отсутствием file-transcription кода.
+5. Запустить заданные статические проверки документации и сохранить fixed attempt; не запускать новые runtime проверки.
 
 ## Не делать
 
@@ -39,7 +40,7 @@
 | --- | --- | --- | --- |
 | Python-проверка относительных Markdown-ссылок и placeholders для корневого README и `docs/**/*.md` | Корень репозитория | Все ссылки существуют; постоянные и исполняемые документы без незаполненных placeholders | Без мутаций |
 | `find specs -maxdepth 2 -type f -print` | Корень репозитория | Каталог `specs/` отсутствует | Чтение |
-| Read `docs/00_spec_rules.md`–`docs/08_changelog.md`, обе миграционные фичи и README | Корень репозитория | Единоличные владельцы, draft boundary и непроверенные критерии согласованы | Без мутаций |
+| Read `AGENTS.md`, `kit/install.sh`, `README.md`, `docs/00_spec_rules.md`–`docs/08_changelog.md`, обе миграционные фичи | Корень репозитория | Нет устаревшего утверждения о том, ставит ли kit демон/autostart; единоличные владельцы, draft boundary и непроверенные критерии согласованы | Без мутаций |
 | `git diff --check` | Корень репозитория | Нет whitespace ошибок | Чтение |
 
 ## Отчёт
