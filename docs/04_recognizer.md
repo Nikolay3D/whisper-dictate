@@ -19,12 +19,27 @@
 | Настройки QSettings: `modelPath`, `keepModelInMemory=false`, `vadEnabled=false`, `vadModelPath` по умолчанию указывает на Silero 6.2.0. | `SettingsDialog`, `DictationController` в `src/whisper-hotkeyd.cpp` | Статически сверено |
 | При keep=false worker загружает модель на задание и выходит после него; при keep=true контексты Whisper и включённого VAD остаются в worker до выключения режима/выхода. | `RecognizerService` и `recognizer-worker.cpp` | Статически сверено; загрузка и локальный распознавательный smoke test выполнялись на этой машине |
 | Worker принимает PCM WAV 16 kHz mono s16le; результат записывает в `outputBase.txt`. Используются `language=ru`, prompt горячих слов и потоки системы. | `recognizer-worker.cpp`, `DictationController` | Статически сверено; runtime на тестовом WAV завершился `status=ok` |
-| FileTranscription может держать одну сервисную сессию через последовательные чанки. При `keep=false` worker завершается только на `endSession`; при `keep=true` готовый worker сохраняется. Поля JSON protocol v1 не меняются. | `RecognizerService::beginSession/endSession`, `src/file-transcription.cpp` | Fake-worker CTest подтвердил два запроса и один PID в обоих keep-режимах |
+| FileTranscription может держать одну сервисную сессию через последовательные чанки. При `keep=false` worker завершается только на `endSession`; при `keep=true` готовый worker сохраняется. Версия JSON protocol — 1. | `RecognizerService::beginSession/endSession`, `src/file-transcription.cpp` | Fake-worker CTest подтвердил два запроса и один PID в обоих keep-режимах |
 
 Настройка `keepModelInMemory` экономит время повторной загрузки, но увеличивает
-использование памяти. GPU намеренно выключен в worker; время полного распознавания
-относительно прежнего CLI/backend отдельно не измерялось. Размер файла модели не
-является оценкой полного RSS.
+использование памяти. Whisper использует доступный GPU; без GPU работает на CPU.
+Размер файла модели не является оценкой полного RSS.
+
+При ошибке загрузки/прогрева/декодирования, таймауте или неожиданном выходе GPU-worker
+сервис один раз запускает новый worker с `useGpu=false`. Незавершённая запись или
+текущий чанк повторяется с прежними путями и prompt, новым generation/requestId;
+промежуточный отказ не выдаётся контроллеру как terminal result. Последующие чанки
+и диктовки используют CPU до изменения настроек распознавателя или перезапуска
+приложения. Ошибки CPU не вызывают новых попыток; отмена и штатный shutdown не
+включают fallback. Ошибки входного аудио, VAD, записи TXT и протокола также не
+переключают backend. VAD работает на CPU.
+
+Проверено 2026-11-05: CTest `recognizer-backend` покрывает GPU/CPU ready,
+отсутствие GPU, ошибки загрузки/прогрева/декодирования, аварийный выход,
+ограничение одной повторной попыткой и отсутствие fallback для audio/write.
+На локальной large-v3-turbo-q8_0 синтетический WAV прошёл через новый worker
+на Vulkan; принудительный CPU с Silero VAD вернул `no_speech`. Это не заменяет
+проверку качества речи и отзывчивости KDE на длинном файле.
 
 ## Обязательные требования
 
@@ -38,7 +53,7 @@
 
 ### Протокол
 
-Daemon посылает `load` (generation, modelPath, vadEnabled, vadModelPath), затем
+Daemon посылает `load` (generation, modelPath, vadEnabled, vadModelPath, useGpu), затем
 worker отвечает `ready`. Каждое `transcribe` содержит generation, уникальный
 requestId, audioPath, outputBase, language, prompt и threads. Ответы: `progress`,
 `result` (status `ok`/`empty`, textPath, reason), `error` (stage, message,
@@ -67,8 +82,8 @@ JSON-lines, диагностика направляется в stderr. Точн�
 
 | Направление | Тип | Обязательные поля сверх `protocol: 1`, `type` |
 |---|---|---|
-| Демон → worker | `load` | положительный целый `generation`, абсолютный `modelPath`, bool `vadEnabled`, `vadModelPath` (пустая строка при выключенном VAD) |
-| Worker → демон | `ready` | те же модельные поля и generation, `backend="cpu"`, целый `loadMs >= 0` |
+| Демон → worker | `load` | положительный целый `generation`, абсолютный `modelPath`, bool `vadEnabled`, `vadModelPath` (пустая строка при выключенном VAD), bool `useGpu` (по умолчанию true) |
+| Worker → демон | `ready` | те же модельные поля и generation, `backend="gpu"` при разрешённом и обнаруженном GPU, иначе `"cpu"`, целый `loadMs >= 0` |
 | Демон → worker | `transcribe` | generation, UUID `requestId`, абсолютные `audioPath`, `outputBase` без `.txt`, `language="ru"`, строка `prompt`, целый `threads >= 1` |
 | Worker → демон | `progress` | generation, requestId, целый percent 0–100 |
 | Worker → демон | `result` | generation, requestId, `status="ok"|"empty"`, `textPath=outputBase+".txt"`, причина |

@@ -35,6 +35,7 @@ signals:
 
 private:
     void startWorker();
+    bool retryOnCpu(const QString &reason);
     void send(const QJsonObject &message);
     void readMessages();
     void fail(const QString &message, bool preserveContext);
@@ -49,6 +50,7 @@ private:
     bool m_pending = false, m_expectedExit = false, m_terminal = false;
     bool m_jobActive = false;
     bool m_restartAfterExit = false;
+    bool m_cpuOnly = false;
     bool m_terminateSent = false;
     bool m_sessionActive = false, m_sessionKeep = false, m_sessionEnding = false;
     quint64 m_generation = 0;

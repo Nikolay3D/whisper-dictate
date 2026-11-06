@@ -15,6 +15,7 @@ RecognizerService::RecognizerService(QObject *parent) : QObject(parent)
     m_timeout = new QTimer(this);
     m_timeout->setSingleShot(true);
     connect(m_timeout, &QTimer::timeout, this, [this]() {
+        if(retryOnCpu(QStringLiteral("Таймаут GPU")))return;
         if (m_process && m_process->state() != QProcess::NotRunning) m_process->kill();
         fail(QStringLiteral("Таймаут распознавателя"), false);
     });
@@ -36,6 +37,7 @@ void RecognizerService::applySettings(const QString &modelPath, bool keep,
     const bool changed = cleanModel != m_modelPath || keep != m_keep ||
                          vadEnabled != m_vadEnabled || cleanVad != m_vadModelPath;
     m_modelPath=cleanModel; m_keep=keep; m_vadEnabled=vadEnabled; m_vadModelPath=cleanVad;
+    if(changed)m_cpuOnly=false;
     if (changed && m_process) {
         m_ready=false; m_modelState=QStringLiteral("Unloading"); m_expectedExit=true;
         m_error.clear(); m_restartAfterExit=m_keep;
@@ -80,12 +82,13 @@ void RecognizerService::startWorker()
             }
             return;
         }
+        if(retryOnCpu(QStringLiteral("Worker завершился неожиданно (код %1)").arg(code)))return;
         m_terminal=false;
         fail(QStringLiteral("Worker завершился неожиданно (код %1)").arg(code),false);
     });
     m_process->start(QCoreApplication::applicationFilePath(),{QStringLiteral("--recognizer-worker")});
     QJsonObject load{{"protocol",1},{"type","load"},{"generation",double(m_generation)},
-                     {"modelPath",m_modelPath},{"vadEnabled",m_vadEnabled},
+                     {"modelPath",m_modelPath},{"vadEnabled",m_vadEnabled},{"useGpu",!m_cpuOnly},
                      {"vadModelPath",m_vadEnabled?m_vadModelPath:QString()}};
     m_timeout->start(120000);
     send(load);
@@ -98,9 +101,27 @@ void RecognizerService::send(const QJsonObject &message)
     m_process->write(line);
 }
 
+bool RecognizerService::retryOnCpu(const QString &reason)
+{
+    if(m_cpuOnly||m_expectedExit||m_sessionEnding)return false;
+    // Единственная повторная попытка в новом процессе: драйвер мог повредить контекст.
+    m_cpuOnly=true;
+    m_pending=m_pending||m_jobActive;
+    m_jobActive=false;m_ready=false;m_terminal=false;m_error.clear();
+    m_requestId.clear();m_buffer.clear();m_timeout->stop();
+    qWarning().noquote()<<QStringLiteral("GPU недоступен, повторяю на CPU: ")+reason;
+    if(m_process) {
+        m_expectedExit=true;m_restartAfterExit=true;
+        m_modelState=QStringLiteral("Unloading");
+        m_process->kill();m_shutdownTimer->start(3000);
+        emit stateChanged();
+    } else startWorker();
+    return true;
+}
+
 void RecognizerService::readMessages()
 {
-    if (!m_process) return;
+    if (!m_process||m_expectedExit) return;
     m_buffer+=m_process->readAllStandardOutput();
     while (true) {
         const qsizetype n=m_buffer.indexOf('\n'); if(n<0) break;
@@ -116,15 +137,17 @@ void RecognizerService::readMessages()
         const QString type=o.value("type").toString();
         if(type==QStringLiteral("ready")) {
             if(m_ready){fail(QStringLiteral("Worker повторно прислал ready"),false);return;}
-            if(!o.value("modelPath").isString()||!o.value("vadEnabled").isBool()||!o.value("vadModelPath").isString()||!o.value("backend").isString()||o.value("backend").toString()!=QStringLiteral("cpu")||!o.value("loadMs").isDouble()||o.value("loadMs").toDouble()<0||std::floor(o.value("loadMs").toDouble())!=o.value("loadMs").toDouble()){
+            const QString backend=o.value("backend").toString();
+            if(!o.value("modelPath").isString()||!o.value("vadEnabled").isBool()||!o.value("vadModelPath").isString()||!o.value("backend").isString()||(backend!=QStringLiteral("cpu")&&backend!=QStringLiteral("gpu"))||(m_cpuOnly&&backend!=QStringLiteral("cpu"))||!o.value("loadMs").isDouble()||o.value("loadMs").toDouble()<0||std::floor(o.value("loadMs").toDouble())!=o.value("loadMs").toDouble()){
                 fail(QStringLiteral("Неверное сообщение ready"),false);return;
             }
             if(o.value("modelPath").toString()!=m_modelPath||o.value("vadEnabled").toBool()!=m_vadEnabled||o.value("vadModelPath").toString()!=(m_vadEnabled?m_vadModelPath:QString())){
                 fail(QStringLiteral("Worker сообщил о другой конфигурации"),false);return;
             }
+            if(backend==QStringLiteral("cpu"))m_cpuOnly=true;
             m_timeout->stop(); m_ready=true; m_modelState=QStringLiteral("Ready"); m_error.clear(); emit stateChanged();
-            qInfo().noquote()<<QStringLiteral("Recognizer ready: generation=%1 loadMs=%2 backend=cpu")
-                                  .arg(m_generation).arg(qint64(o.value("loadMs").toDouble()));
+            qInfo().noquote()<<QStringLiteral("Recognizer ready: generation=%1 loadMs=%2 backend=%3")
+                                  .arg(m_generation).arg(qint64(o.value("loadMs").toDouble())).arg(backend);
             if(m_pending) {
                 m_requestId=QUuid::createUuid().toString(QUuid::WithoutBraces); m_terminal=false;
                 send({{"protocol",1},{"type","transcribe"},{"generation",double(m_generation)},
@@ -144,6 +167,8 @@ void RecognizerService::readMessages()
             const QString id=o.value("requestId").toString();
             if(!id.isEmpty() && id!=m_requestId) continue;
             if(id.isEmpty()&&o.value("contextUsable").toBool()) {fail(QStringLiteral("Ошибка загрузки worker с исправным контекстом"),false);return;}
+            const QString stage=o.value("stage").toString();
+            if((stage==QStringLiteral("load")||stage==QStringLiteral("warmup")||stage==QStringLiteral("decode"))&&retryOnCpu(o.value("message").toString()))return;
             fail(o.value("message").toString(QStringLiteral("Ошибка распознавателя")),o.value("contextUsable").toBool());
         } else if(type==QStringLiteral("result")) {
             const QString status=o.value("status").toString(),reason=o.value("reason").toString(),textPath=o.value("textPath").toString();
@@ -187,6 +212,7 @@ void RecognizerService::transcribe(const QString &audioPath,const QString &outpu
     if(m_pending||m_jobActive||m_sessionEnding) { emit completed(false,false,QString(),QStringLiteral("Приложение занято")); return; }
     m_audioPath=audioPath; m_outputBase=outputBase; m_prompt=prompt; m_pending=true;
     if(m_ready) { readMessages();
+        if(!m_ready)return;
         m_requestId=QUuid::createUuid().toString(QUuid::WithoutBraces);m_terminal=false;
         send({{"protocol",1},{"type","transcribe"},{"generation",double(m_generation)},
               {"requestId",m_requestId},{"audioPath",m_audioPath},{"outputBase",m_outputBase},

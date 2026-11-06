@@ -153,7 +153,17 @@ int runRecognizerWorker()
             const QJsonValue gen=o.value("generation"), model=o.value("modelPath"), vadFlag=o.value("vadEnabled"), vadModel=o.value("vadModelPath");
             if(!gen.isDouble()||gen.toDouble()<1||std::floor(gen.toDouble())!=gen.toDouble()||gen.toDouble()>9007199254740991.0||!model.isString()||!QDir::isAbsolutePath(model.toString())||!vadFlag.isBool()||!vadModel.isString()||(vadFlag.toBool()&&!QDir::isAbsolutePath(vadModel.toString()))){auto e=base("error",generation);e.insert("stage","protocol");e.insert("message","неверные поля load");e.insert("contextUsable",false);send(e);break;}
             generation=uint64_t(gen.toDouble()); modelPath=model.toString(); vadEnabled=vadFlag.toBool(); vadPath=vadEnabled?vadModel.toString():QString();
-            QElapsedTimer timer;timer.start(); auto cp=whisper_context_default_params();cp.use_gpu=false;
+            if(o.contains("useGpu")&&!o.value("useGpu").isBool()) {
+                auto e=base("error",generation);e.insert("stage","protocol");e.insert("message","неверное поле useGpu");e.insert("contextUsable",false);send(e);break;
+            }
+            bool useGpu=false;
+            if(o.value("useGpu").toBool(true)) {
+                for(size_t i=0;i<ggml_backend_dev_count();++i) {
+                    const auto type=ggml_backend_dev_type(ggml_backend_dev_get(i));
+                    if(type==GGML_BACKEND_DEVICE_TYPE_GPU||type==GGML_BACKEND_DEVICE_TYPE_IGPU) {useGpu=true;break;}
+                }
+            }
+            QElapsedTimer timer;timer.start(); auto cp=whisper_context_default_params();cp.use_gpu=useGpu;
             ctx=whisper_init_from_file_with_params(modelPath.toUtf8().constData(),cp);
             QString failure;
             if(!ctx) failure=QStringLiteral("не удалось загрузить модель Whisper");
@@ -170,7 +180,7 @@ int runRecognizerWorker()
                 }
             }
             if(!failure.isEmpty()) { if(vad) whisper_vad_free(vad);vad=nullptr;if(ctx)whisper_free(ctx);ctx=nullptr;auto e=base("error",generation);e.insert("stage","load");e.insert("message",failure);e.insert("contextUsable",false);send(e);continue; }
-            loaded=true; QJsonObject ready=base("ready",generation);ready.insert("modelPath",modelPath);ready.insert("vadEnabled",vadEnabled);ready.insert("vadModelPath",vadEnabled?vadPath:QString());ready.insert("backend","cpu");ready.insert("loadMs",timer.elapsed());send(ready); continue;
+            loaded=true; QJsonObject ready=base("ready",generation);ready.insert("modelPath",modelPath);ready.insert("vadEnabled",vadEnabled);ready.insert("vadModelPath",vadEnabled?vadPath:QString());ready.insert("backend",useGpu?"gpu":"cpu");ready.insert("loadMs",timer.elapsed());send(ready); continue;
         }
         if(type=="transcribe") {
             const QString id=o.value("requestId").toString(); auto fail=[&](const QString &stage,const QString &message,bool usable){auto e=base("error",generation);e.insert("requestId",id);e.insert("stage",stage);e.insert("message",message);e.insert("contextUsable",usable);send(e);};
