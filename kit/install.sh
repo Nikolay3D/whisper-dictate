@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # install.sh — установка Whisper-диктовки (Arch Linux, KDE/Plasma, Wayland)
-# Перeчень файлов набора: whisper-dictate, beep_*.wav, README.md
+# Перечень файлов набора: whisper-dictate, whisper-npu-env, beep_*.wav, README.md
 set -euo pipefail
 
 SCRIPT_NAME="whisper-dictate"
@@ -51,6 +51,9 @@ if [ -x "../src/build/whisper-hotkeyd" ]; then
     install -m 755 "../src/build/whisper-hotkeyd" "$HOME/.local/bin/whisper-hotkeyd"
     sed "s|^Exec=.*|Exec=$HOME/.local/bin/whisper-hotkeyd|" \
         "../src/whisper-hotkeyd.desktop" > "$HOME/.config/autostart/whisper-hotkeyd.desktop"
+    if [ -x "../src/build/whisper-npu-native" ]; then
+        install -m 755 "../src/build/whisper-npu-native" "$HOME/.local/bin/whisper-npu-native"
+    fi
     daemon_installed=true
     echo "      демон и автозапуск установлены"
 else
@@ -86,6 +89,19 @@ else
     fi
     mv -f "$vad_tmp" "$VAD_FILE"
     echo "    модель скачана и проверена."
+fi
+
+echo
+echo "==> Дополнительно: Intel NPU (необязательно)"
+install -m 755 whisper-npu-native-env "$HOME/.local/bin/whisper-npu-env"
+echo "      $PWD/whisper-npu-native-env  ->  $HOME/.local/bin/whisper-npu-env"
+NPU_ENV="$HOME/.local/share/whisper/npu-native"
+read -r -p "    Подготовить автономное окружение NPU (C++ OpenVINO, без Python, около 320 МБ)? [y/N] " npu_ans
+if [ "${npu_ans:-n}" = "y" ] || [ "${npu_ans:-n}" = "Y" ]; then
+    "$HOME/.local/bin/whisper-npu-env" install --env "$NPU_ENV"
+    echo "    Модель OpenVINO для NPU можно скачать позже: whisper-npu-env model"
+else
+    echo "    пропущено. Позже: whisper-npu-env install   (и whisper-npu-env model)"
 fi
 
 if [ "$daemon_installed" = true ]; then

@@ -28,6 +28,9 @@
 | [07_quality_register.md](07_quality_register.md) | Непроверенные свойства, риски и техдолг |
 | [08_changelog.md](08_changelog.md) | Даты и summary принятых изменений |
 | [09_audio_transcription.md](09_audio_transcription.md) | UX и lifecycle распознавания локальных файлов, публикация TXT и acceptance evidence |
+| [10_npu.md](10_npu.md) | Intel NPU: настройка, модель, диагностика и границы проверок |
+| [11_try_npu.md](11_try_npu.md) | Пошаговый быстрый старт для проверки распознавания на NPU |
+| [whisper-dictate-architecture.excalidraw](whisper-dictate-architecture.excalidraw) | Блок-схема приложения и расположения моделей |
 | `docs/changes/` | Specs активных изменений; завершённые материалы хранятся в Git-истории |
 
 Сборка и пользовательский запуск описаны в корневом `README.md` и `src/README.md`.

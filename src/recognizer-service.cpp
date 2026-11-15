@@ -17,7 +17,7 @@ RecognizerService::RecognizerService(QObject *parent) : QObject(parent)
     connect(m_timeout, &QTimer::timeout, this, [this]() {
         if(retryOnCpu(QStringLiteral("Таймаут GPU")))return;
         if (m_process && m_process->state() != QProcess::NotRunning) m_process->kill();
-        fail(QStringLiteral("Таймаут распознавателя"), false);
+        fail(m_backend==QStringLiteral("npu")?QStringLiteral("NPU не ответил вовремя. Откройте настройки → Проверить NPU; проверьте совместимость модели и драйвера или выберите GPU."):QStringLiteral("Таймаут распознавателя"), false);
     });
     m_shutdownTimer=new QTimer(this);m_shutdownTimer->setSingleShot(true);
     connect(m_shutdownTimer,&QTimer::timeout,this,[this](){
@@ -30,25 +30,28 @@ RecognizerService::RecognizerService(QObject *parent) : QObject(parent)
 }
 
 void RecognizerService::applySettings(const QString &modelPath, bool keep,
-                                      bool vadEnabled, const QString &vadModelPath)
+                                      bool vadEnabled, const QString &vadModelPath,const QString &backend,
+                                      const QString &npuModelPath,const QString &npuEnv)
 {
     const QString cleanModel = QDir::cleanPath(QFileInfo(modelPath).absoluteFilePath());
     const QString cleanVad = vadEnabled ? QDir::cleanPath(QFileInfo(vadModelPath).absoluteFilePath()) : QString();
     const bool changed = cleanModel != m_modelPath || keep != m_keep ||
-                         vadEnabled != m_vadEnabled || cleanVad != m_vadModelPath;
+                         vadEnabled != m_vadEnabled || cleanVad != m_vadModelPath || backend!=m_backend ||
+                         npuModelPath!=m_npuModelPath||npuEnv!=m_npuEnv;
+    m_backend=backend;m_npuModelPath=npuModelPath;m_npuEnv=npuEnv;
     m_modelPath=cleanModel; m_keep=keep; m_vadEnabled=vadEnabled; m_vadModelPath=cleanVad;
     if(changed)m_cpuOnly=false;
     if (changed && m_process) {
         m_ready=false; m_modelState=QStringLiteral("Unloading"); m_expectedExit=true;
-        m_error.clear(); m_restartAfterExit=m_keep;
+        m_error.clear(); m_restartAfterExit=m_keep||m_backend==QStringLiteral("npu");
         send({{"protocol",1},{"type","shutdown"}});
         m_shutdownTimer->start(3000);
         emit stateChanged();
     } else if (changed) {
         m_ready=false; m_modelState=QStringLiteral("Unloaded"); emit stateChanged();
     }
-    if (!changed && m_modelState==QStringLiteral("Error") && m_keep && !m_process && !m_pending) startWorker();
-    if (m_keep && !m_ready && !m_pending && !m_process) startWorker();
+    if (!changed && m_modelState==QStringLiteral("Error") && (m_keep||m_backend==QStringLiteral("npu")) && !m_process && !m_pending) startWorker();
+    if ((m_keep||(changed&&m_backend==QStringLiteral("npu"))) && !m_ready && !m_pending && !m_process) startWorker();
 }
 
 void RecognizerService::startWorker()
@@ -84,13 +87,16 @@ void RecognizerService::startWorker()
         }
         if(retryOnCpu(QStringLiteral("Worker завершился неожиданно (код %1)").arg(code)))return;
         m_terminal=false;
-        fail(QStringLiteral("Worker завершился неожиданно (код %1)").arg(code),false);
+        QString reason=QStringLiteral("Worker завершился неожиданно (код %1)").arg(code);
+        if(m_backend==QStringLiteral("npu"))reason+=QStringLiteral(". Откройте настройки → Проверить NPU. Проверьте совместимость OpenVINO, NPU-драйвера и модели или выберите GPU.");
+        fail(reason,false);
     });
     m_process->start(QCoreApplication::applicationFilePath(),{QStringLiteral("--recognizer-worker")});
     QJsonObject load{{"protocol",1},{"type","load"},{"generation",double(m_generation)},
                      {"modelPath",m_modelPath},{"vadEnabled",m_vadEnabled},{"useGpu",!m_cpuOnly},
+                     {"backend",m_backend},{"npuModelPath",m_npuModelPath},{"npuEnv",m_npuEnv},
                      {"vadModelPath",m_vadEnabled?m_vadModelPath:QString()}};
-    m_timeout->start(120000);
+    m_timeout->start(m_backend==QStringLiteral("npu")?930000:120000);
     send(load);
 }
 
@@ -103,7 +109,7 @@ void RecognizerService::send(const QJsonObject &message)
 
 bool RecognizerService::retryOnCpu(const QString &reason)
 {
-    if(m_cpuOnly||m_expectedExit||m_sessionEnding)return false;
+    if(m_backend!=QStringLiteral("auto")||m_cpuOnly||m_expectedExit||m_sessionEnding)return false;
     // Единственная повторная попытка в новом процессе: драйвер мог повредить контекст.
     m_cpuOnly=true;
     m_pending=m_pending||m_jobActive;
@@ -138,7 +144,9 @@ void RecognizerService::readMessages()
         if(type==QStringLiteral("ready")) {
             if(m_ready){fail(QStringLiteral("Worker повторно прислал ready"),false);return;}
             const QString backend=o.value("backend").toString();
-            if(!o.value("modelPath").isString()||!o.value("vadEnabled").isBool()||!o.value("vadModelPath").isString()||!o.value("backend").isString()||(backend!=QStringLiteral("cpu")&&backend!=QStringLiteral("gpu"))||(m_cpuOnly&&backend!=QStringLiteral("cpu"))||!o.value("loadMs").isDouble()||o.value("loadMs").toDouble()<0||std::floor(o.value("loadMs").toDouble())!=o.value("loadMs").toDouble()){
+            const bool validBackend=m_backend==QStringLiteral("npu")?backend==QStringLiteral("npu"):
+                (backend==QStringLiteral("cpu")||backend==QStringLiteral("gpu"));
+            if(!o.value("modelPath").isString()||!o.value("vadEnabled").isBool()||!o.value("vadModelPath").isString()||!o.value("backend").isString()||!validBackend||(m_cpuOnly&&backend!=QStringLiteral("cpu"))||!o.value("loadMs").isDouble()||o.value("loadMs").toDouble()<0||std::floor(o.value("loadMs").toDouble())!=o.value("loadMs").toDouble()){
                 fail(QStringLiteral("Неверное сообщение ready"),false);return;
             }
             if(o.value("modelPath").toString()!=m_modelPath||o.value("vadEnabled").toBool()!=m_vadEnabled||o.value("vadModelPath").toString()!=(m_vadEnabled?m_vadModelPath:QString())){
@@ -158,6 +166,10 @@ void RecognizerService::readMessages()
                 const double seconds=QFileInfo(m_audioPath).size()/32000.0;
                 m_timeout->start(qMax(120000,int(qMin(6000000.0,seconds*10000.0))));
                 m_pending=false;
+            } else if(m_backend==QStringLiteral("npu")&&!m_keep&&!m_sessionActive) {
+                // Диагностика при старте завершена; keep=false не удерживает модель.
+                m_ready=false;m_modelState=QStringLiteral("Unloading");m_expectedExit=true;
+                send({{"protocol",1},{"type","shutdown"}});emit stateChanged();
             }
         } else if(type==QStringLiteral("error")) {
             static const QStringList stages={QStringLiteral("load"),QStringLiteral("warmup"),QStringLiteral("audio"),QStringLiteral("vad"),QStringLiteral("decode"),QStringLiteral("write"),QStringLiteral("protocol")};

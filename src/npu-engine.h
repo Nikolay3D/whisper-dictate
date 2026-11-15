@@ -1,0 +1,31 @@
+#pragma once
+
+#include <QProcess>
+#include <QJsonObject>
+#include <QStringList>
+#include <vector>
+
+// Нативные библиотеки OpenVINO GenAI; интерпретатор Python не нужен.
+QString defaultNpuEnv();
+bool npuNativeRuntimeReady(const QString &envDir);
+void configureNpuProcess(QProcess &process,const QString &envDir);
+// Директория окружения по старому сохранённому пути к интерпретатору;
+// пустая строка, если такой директории нет.
+QString npuEnvFromPythonPath(const QString &python);
+// Извлечённый из ресурсов helper подготовки окружения (whisper-npu-env).
+QString npuEnvScriptPath();
+
+// Запускается только в worker; диагностику GUI выполняет отдельный QProcess.
+class NpuEngine
+{
+public:
+    ~NpuEngine();
+    static QString helperPath();
+    static QString envError(const QString &envDir);
+    bool load(const QString &envDir,const QString &model,QString &error);
+    bool decode(const std::vector<float> &samples,QStringList &lines,QString &error);
+private:
+    bool receive(QJsonObject &message,int timeout,QString &error);
+    QProcess m_process;
+    QByteArray m_buffer,m_stderr;
+};

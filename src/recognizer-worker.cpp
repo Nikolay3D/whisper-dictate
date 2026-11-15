@@ -1,4 +1,5 @@
 #include "recognizer-worker.h"
+#include "npu-engine.h"
 
 #include <QCoreApplication>
 #include <QDir>
@@ -22,6 +23,7 @@
 #include <vector>
 #include <iostream>
 #include <string>
+#include <memory>
 
 namespace {
 struct Pcm { std::vector<float> samples; QString error; };
@@ -138,6 +140,7 @@ int runRecognizerWorker()
     if(getppid()!=parent)return 1;
     uint64_t generation=0; whisper_context *ctx=nullptr; whisper_vad_context *vad=nullptr;
     QString modelPath, vadPath; bool vadEnabled=false, loaded=false, loadSeen=false, haveJob=false;
+    std::unique_ptr<NpuEngine> npu;
     std::string rawLine;
     while(std::getline(std::cin,rawLine)) {
         if(rawLine.empty()) continue;
@@ -148,7 +151,7 @@ int runRecognizerWorker()
         if(o.value("protocol").toInt()!=1) break;
         if(type=="shutdown") break;
         if(type=="load") {
-            if(loadSeen||loaded||ctx||vad){auto e=base("error",generation);e.insert("stage","protocol");e.insert("message","повторная загрузка в одном worker запрещена");e.insert("contextUsable",false);send(e);break;}
+            if(loadSeen||loaded||ctx||vad||npu){auto e=base("error",generation);e.insert("stage","protocol");e.insert("message","повторная загрузка в одном worker запрещена");e.insert("contextUsable",false);send(e);break;}
             loadSeen=true;
             const QJsonValue gen=o.value("generation"), model=o.value("modelPath"), vadFlag=o.value("vadEnabled"), vadModel=o.value("vadModelPath");
             if(!gen.isDouble()||gen.toDouble()<1||std::floor(gen.toDouble())!=gen.toDouble()||gen.toDouble()>9007199254740991.0||!model.isString()||!QDir::isAbsolutePath(model.toString())||!vadFlag.isBool()||!vadModel.isString()||(vadFlag.toBool()&&!QDir::isAbsolutePath(vadModel.toString()))){auto e=base("error",generation);e.insert("stage","protocol");e.insert("message","неверные поля load");e.insert("contextUsable",false);send(e);break;}
@@ -163,14 +166,24 @@ int runRecognizerWorker()
                     if(type==GGML_BACKEND_DEVICE_TYPE_GPU||type==GGML_BACKEND_DEVICE_TYPE_IGPU) {useGpu=true;break;}
                 }
             }
+            const QString backend=o.value("backend").toString(QStringLiteral("auto"));
+            if(backend!=QStringLiteral("auto")&&backend!=QStringLiteral("npu")) {
+                auto e=base("error",generation);e.insert("stage","protocol");e.insert("message","неизвестный backend");e.insert("contextUsable",false);send(e);break;
+            }
             QElapsedTimer timer;timer.start(); auto cp=whisper_context_default_params();cp.use_gpu=useGpu;
-            ctx=whisper_init_from_file_with_params(modelPath.toUtf8().constData(),cp);
             QString failure;
-            if(!ctx) failure=QStringLiteral("не удалось загрузить модель Whisper");
-            if(failure.isEmpty()&&vadEnabled) { auto vp=whisper_vad_default_context_params(); vp.use_gpu=false;vp.n_threads=qMax(1,QThread::idealThreadCount());vad=whisper_vad_init_from_file_with_params(vadPath.toUtf8().constData(),vp);if(!vad)failure=QStringLiteral("не удалось загрузить модель VAD"); }
+            if(backend==QStringLiteral("npu")) {
+                npu=std::make_unique<NpuEngine>();
+                const QString env=o.value("npuEnv").toString(defaultNpuEnv());
+                if(!npu->load(env,o.value("npuModelPath").toString(),failure)&&failure.isEmpty())failure=QStringLiteral("Не удалось запустить OpenVINO NPU. Выполните проверку NPU в настройках.");
+            } else {
+                ctx=whisper_init_from_file_with_params(modelPath.toUtf8().constData(),cp);
+                if(!ctx)failure=QStringLiteral("не удалось загрузить модель Whisper");
+            }
+            if(failure.isEmpty()&&vadEnabled) { auto vp=whisper_vad_default_context_params(); vp.use_gpu=false;vp.n_threads=qMax(1,QThread::idealThreadCount());vad=whisper_vad_init_from_file_with_params(vadPath.toUtf8().constData(),vp);if(!vad)failure=QStringLiteral("Не удалось загрузить модель VAD: %1. Выберите читаемый файл Silero VAD в настройках или выключите обработку пауз.").arg(vadPath); }
             if(failure.isEmpty()) {
                 std::vector<float> warm(16000,0.0f); QStringList ignored; QString err;
-                if(!decode(ctx,warm,QString(),qMax(1,QThread::idealThreadCount()),nullptr,err,ignored)) failure=QStringLiteral("прогрев Whisper: ")+err;
+                if(!npu&&!decode(ctx,warm,QString(),qMax(1,QThread::idealThreadCount()),nullptr,err,ignored)) failure=QStringLiteral("прогрев Whisper: ")+err;
                 if(failure.isEmpty()&&vad) {
                     auto vadParams=whisper_vad_default_params();
                     vadParams.threshold=0.5f;vadParams.min_speech_duration_ms=100;vadParams.min_silence_duration_ms=700;vadParams.speech_pad_ms=0;vadParams.samples_overlap=0;
@@ -179,8 +192,8 @@ int runRecognizerWorker()
                     whisper_vad_reset_state(vad);
                 }
             }
-            if(!failure.isEmpty()) { if(vad) whisper_vad_free(vad);vad=nullptr;if(ctx)whisper_free(ctx);ctx=nullptr;auto e=base("error",generation);e.insert("stage","load");e.insert("message",failure);e.insert("contextUsable",false);send(e);continue; }
-            loaded=true; QJsonObject ready=base("ready",generation);ready.insert("modelPath",modelPath);ready.insert("vadEnabled",vadEnabled);ready.insert("vadModelPath",vadEnabled?vadPath:QString());ready.insert("backend",useGpu?"gpu":"cpu");ready.insert("loadMs",timer.elapsed());send(ready); continue;
+            if(!failure.isEmpty()) { npu.reset();if(vad) whisper_vad_free(vad);vad=nullptr;if(ctx)whisper_free(ctx);ctx=nullptr;auto e=base("error",generation);e.insert("stage","load");e.insert("message",failure);e.insert("contextUsable",false);send(e);continue; }
+            loaded=true; QJsonObject ready=base("ready",generation);ready.insert("modelPath",modelPath);ready.insert("vadEnabled",vadEnabled);ready.insert("vadModelPath",vadEnabled?vadPath:QString());ready.insert("backend",npu?"npu":useGpu?"gpu":"cpu");ready.insert("loadMs",timer.elapsed());send(ready); continue;
         }
         if(type=="transcribe") {
             const QString id=o.value("requestId").toString(); auto fail=[&](const QString &stage,const QString &message,bool usable){auto e=base("error",generation);e.insert("requestId",id);e.insert("stage",stage);e.insert("message",message);e.insert("contextUsable",usable);send(e);};
@@ -196,7 +209,8 @@ int runRecognizerWorker()
             if(vad&&prepared.empty()) { QSaveFile f(o.value("outputBase").toString()+QStringLiteral(".txt"));if(!f.open(QIODevice::WriteOnly)||!f.commit()){fail("write","не удалось создать пустой TXT",true);}else{auto r=base("result",generation);r.insert("requestId",id);r.insert("status","empty");r.insert("textPath",f.fileName());r.insert("reason","no_speech");send(r);} haveJob=false;continue; }
             if(!vad) prepared=std::move(pcm.samples);
             QStringList lines; Progress pr{generation,id};
-            if(!decode(ctx,prepared,o.value("prompt").toString(),o.value("threads").toInt(1),&pr,err,lines)){fail("decode",err,false);haveJob=false;continue;}
+            const bool decoded=npu?npu->decode(prepared,lines,err):decode(ctx,prepared,o.value("prompt").toString(),o.value("threads").toInt(1),&pr,err,lines);
+            if(!decoded){fail("decode",err,false);haveJob=false;continue;}
             const QString path=o.value("outputBase").toString()+QStringLiteral(".txt"); QSaveFile f(path);
             if(!f.open(QIODevice::WriteOnly)){fail("write",f.errorString(),true);haveJob=false;continue;}
             QByteArray bytes=lines.join(QLatin1Char('\n')).toUtf8(); if(!bytes.isEmpty())bytes.append('\n');

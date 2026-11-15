@@ -12,8 +12,18 @@
 этот сценарий использует общий worker и не меняет clipboard, историю или архив.
 Ручная Plasma Wayland и реальная речевая приёмка этой функции пока не выполнена.
 
+Блок-схема компонентов и моделей: [whisper-dictate-architecture.excalidraw](docs/whisper-dictate-architecture.excalidraw).
+
 `kit/whisper-dictate` остаётся отдельным сценарием записи и запуска `whisper-cli`.
 Настройки демона на него не распространяются.
+
+В настройках демона можно выбрать Intel NPU через OpenVINO GenAI. Режим работает в
+нативном C++ runtime `~/.local/share/whisper/npu-native`: OpenVINO GenAI
+и его библиотеки. Python для приложения не требуется. Кнопка «Подготовить
+окружение» создаёт его, «Проверить NPU» показывает проблемы и способы исправления.
+Модель OpenVINO скачивается командой `whisper-npu-env model`. Подробно — в
+[быстром старте NPU](docs/11_try_npu.md) и [технической инструкции](docs/10_npu.md).
+По умолчанию используется GPU с резервным CPU.
 
 ## Структура
 

@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# Совместимая команда для нативного OpenVINO GenAI без Python.
+set -euo pipefail
+exec bash "$(dirname "$0")/whisper-npu-native-env" "$@"

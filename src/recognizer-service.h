@@ -13,7 +13,8 @@ class RecognizerService : public QObject
 public:
     explicit RecognizerService(QObject *parent = nullptr);
     void applySettings(const QString &modelPath, bool keep, bool vadEnabled,
-                       const QString &vadModelPath);
+                       const QString &vadModelPath,const QString &backend=QStringLiteral("auto"),
+                       const QString &npuModelPath=QString(),const QString &npuEnv=QString());
     void transcribe(const QString &audioPath, const QString &outputBase,
                     const QString &prompt);
     bool beginSession(bool keepWorker);
@@ -45,6 +46,7 @@ private:
     QTimer *m_shutdownTimer = nullptr;
     QByteArray m_buffer;
     QString m_modelPath, m_vadModelPath, m_audioPath, m_outputBase, m_prompt;
+    QString m_backend=QStringLiteral("auto"),m_npuModelPath,m_npuEnv;
     QString m_modelState = QStringLiteral("Unloaded"), m_error;
     bool m_keep = false, m_vadEnabled = false, m_ready = false;
     bool m_pending = false, m_expectedExit = false, m_terminal = false;

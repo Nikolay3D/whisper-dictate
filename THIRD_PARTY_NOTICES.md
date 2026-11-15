@@ -21,6 +21,8 @@
 | `wl-clipboard` (`wl-copy`) | GPL-3.0-or-later | внешняя утилита, копирует текст в буфер |
 | `pulseaudio`/PipeWire `parec` | LGPL-2.1 | внешняя утилита записи с микрофона |
 | `ffmpeg` | GPL-3.0 (сборка Arch) | внешняя утилита, конвертация wav |
+| OpenVINO / OpenVINO GenAI / OpenVINO Tokenizers | Apache-2.0 | необязательный runtime Intel NPU в автономном окружении, скачивается отдельно; не включён в бинарник |
+| Intel Linux NPU driver / NPU compiler | MIT/BSD и Apache-2.0; firmware имеет отдельные условия | необязательные системные компоненты NPU, устанавливаются отдельно |
 
 ## MIT-компоненты (требование: сохранить уведомление о копирайте)
 

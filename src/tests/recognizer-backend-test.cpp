@@ -38,9 +38,9 @@ int main(int argc,char **argv)
                 if(type=="load") {generation=o.value("generation").toInt();gpu=o.value("useGpu").toBool();}
                 QJsonObject response{{"protocol",1},{"generation",generation}};
                 const bool load=type=="load";
-                const bool crash=(gpu&&mode==(load?"load-crash":"decode-crash"))||mode=="both-crash";
+                const bool crash=(gpu&&mode==(load?"load-crash":"decode-crash"))||mode=="both-crash"||mode=="npu-crash";
                 if(crash){::_exit(9);}
-                const bool error=(gpu&&((load&&(mode=="load-error"||mode=="warmup-error"))||(!load&&mode=="decode-error")))||
+                const bool error=(load&&mode=="npu-load-error")||(gpu&&((load&&(mode=="load-error"||mode=="warmup-error"))||(!load&&mode=="decode-error")))||
                     (!load&&(mode=="audio-error"||mode=="write-error"));
                 if(error) {
                     response.insert("type","error");
@@ -51,7 +51,7 @@ int main(int argc,char **argv)
                 } else if(load) {
                     response.insert("type","ready");response.insert("modelPath",o.value("modelPath"));
                     response.insert("vadEnabled",false);response.insert("vadModelPath",QString());
-                    response.insert("backend",gpu&&mode!="no-gpu"?"gpu":"cpu");response.insert("loadMs",0);
+                    response.insert("backend",o.value("backend")=="npu"?"npu":gpu&&mode!="no-gpu"?"gpu":"cpu");response.insert("loadMs",0);
                 } else {
                     QFile output(o.value("outputBase").toString()+".txt");
                     if(!output.open(QIODevice::WriteOnly)){app.exit(11);return;}
@@ -68,13 +68,14 @@ int main(int argc,char **argv)
     QTemporaryDir dir;if(!dir.isValid())return 1;
     for(const QByteArray &scenario:{QByteArray("gpu"),QByteArray("no-gpu"),QByteArray("load-error"),QByteArray("warmup-error"),
             QByteArray("load-crash"),QByteArray("decode-error"),QByteArray("decode-crash"),QByteArray("both-crash"),
-            QByteArray("audio-error"),QByteArray("write-error")}) {
+            QByteArray("audio-error"),QByteArray("write-error"),QByteArray("npu"),QByteArray("npu-load-error"),QByteArray("npu-crash")}) {
         qputenv("WHISPER_TEST_BACKEND_MODE",scenario);
         const QString tracePath=dir.filePath(QString::fromLatin1(scenario)+".jsonl");
         qputenv("WHISPER_TEST_BACKEND_TRACE",tracePath.toLocal8Bit());
         RecognizerService service;QEventLoop loop;int terminals=0;bool failed=false;
-        const bool expectedFailure=scenario=="both-crash"||scenario=="audio-error"||scenario=="write-error";
-        service.applySettings(dir.filePath("model.bin"),false,false,QString());
+        const bool npu=scenario.startsWith("npu");
+        const bool expectedFailure=scenario=="both-crash"||scenario=="audio-error"||scenario=="write-error"||scenario=="npu-load-error"||scenario=="npu-crash";
+        service.applySettings(dir.filePath("model.bin"),false,false,QString(),npu?QStringLiteral("npu"):QStringLiteral("auto"),dir.path(),QStringLiteral("/test/env"));
         if(!service.beginSession(false))return 2;
         QObject::connect(&service,&RecognizerService::completed,&loop,[&](bool ok,bool,const QString &path,const QString &){
             ++terminals;
@@ -93,9 +94,10 @@ int main(int argc,char **argv)
             if(o.value("type")=="load")loads.append(o);
             if(o.value("type")=="transcribe")jobs.append(o);
         }
-        const bool retry=scenario!="gpu"&&scenario!="no-gpu"&&scenario!="audio-error"&&scenario!="write-error";
+        const bool retry=!npu&&scenario!="gpu"&&scenario!="no-gpu"&&scenario!="audio-error"&&scenario!="write-error";
         if(loads.size()!=(retry?2:1)||!loads.first().value("useGpu").toBool())failed=true;
         if(retry&&(loads.last().value("useGpu").toBool(true)||loads.last().value("generation").toInt()!=2))failed=true;
+        if(npu&&(loads.first().value("npuModelPath")!=dir.path()||loads.first().value("npuEnv")!="/test/env"))failed=true;
         if(scenario=="decode-error"||scenario=="decode-crash") {
             if(jobs.size()!=3||jobs[0].value("audioPath")!=jobs[1].value("audioPath")||
                jobs[0].value("outputBase")!=jobs[1].value("outputBase")||jobs[0].value("prompt")!=jobs[1].value("prompt")||

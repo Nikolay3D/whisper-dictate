@@ -1,4 +1,5 @@
 #include "resource-monitor.h"
+#include "npu-metrics.h"
 
 #include <QDir>
 #include <QCoreApplication>
@@ -38,7 +39,7 @@ struct MonitorState {
     bool havePrevious = false;
     QString cpu = QStringLiteral("…");
     QString ram = QStringLiteral("н/д");
-    QStringList gpu{QStringLiteral("GPU: н/д")};
+    NpuMetrics npu;
 };
 
 bool readProc(qint64 pid, Proc &out)
@@ -134,7 +135,7 @@ QString memoryText(quint64 kb,bool rss)
     return QStringLiteral("%1 ГиБ%2").arg(locale.toString(bytes/1073741824.0,'f',2)).arg(rss?QStringLiteral(" RSS"):QString());
 }
 
-void sample(MonitorState &state,const QList<qint64> &roots,int expectedIntervalMs,QString &cpu,QString &ram,QStringList &gpu)
+void sample(MonitorState &state,const QList<qint64> &roots,int expectedIntervalMs,QString &cpu,QString &ram,QStringList &gpu,QStringList &npu)
 {
     QHash<QString,Proc> current;
     for(qint64 pid:roots)collectTree(pid,0,0,current);
@@ -178,8 +179,9 @@ void sample(MonitorState &state,const QList<qint64> &roots,int expectedIntervalM
         QString vram=anyVram&&vramByDevice.contains(device)?memoryText(vramByDevice.value(device)/1024, false):QStringLiteral("н/д VRAM");
         gpu<<QStringLiteral("GPU %1: %2 · VRAM %3").arg(device,usage,vram);
     }
+    npu=state.npu.sample(std::chrono::duration_cast<std::chrono::microseconds>(now.time_since_epoch()).count());
     state.previousProcs=current;state.previousGpu=clients;state.previousAt=now;state.havePrevious=true;
-    cpu=state.cpu;ram=state.ram;gpu=state.gpu;
+    cpu=state.cpu;ram=state.ram;
     Q_UNUSED(expectedIntervalMs);
 }
 }
@@ -211,8 +213,8 @@ void ResourceMonitor::run()
     MonitorState state;
     while(!m_stopping){
         QList<qint64> pids;bool busy=false;{QMutexLocker lock(&m_mutex);pids=m_pids;busy=m_busy;}
-        QString cpu,ram;QStringList gpu;sample(state,pids,busy?1000:3000,cpu,ram,gpu);
-        emit metricsChanged(cpu,ram,gpu);
+        QString cpu,ram;QStringList gpu,npu;sample(state,pids,busy?1000:3000,cpu,ram,gpu,npu);
+        emit metricsChanged(cpu,ram,gpu,npu);
         QMutexLocker lock(&m_mutex);
         if(!m_stopping)m_wake.wait(&m_mutex,busy?1000:3000);
     }

@@ -18,7 +18,7 @@ public:
     void setBusy(bool busy);
 
 signals:
-    void metricsChanged(const QString &cpu, const QString &ram, const QStringList &gpu);
+    void metricsChanged(const QString &cpu, const QString &ram, const QStringList &gpu,const QStringList &npu);
 
 protected:
     void run() override;

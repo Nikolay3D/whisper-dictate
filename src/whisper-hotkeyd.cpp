@@ -62,6 +62,8 @@
 #include "recognizer-worker.h"
 #include "recognizer-service.h"
 #include "resource-monitor.h"
+#include "npu-settings-widget.h"
+#include "npu-engine.h"
 
 static const int kPostRollMs = 600;      // хвост после стопа: whisper дорешивает
                                          // последний слог/слово в тишине перед EOF
@@ -175,7 +177,7 @@ public:
 
         QVBoxLayout *layout = new QVBoxLayout(this);
         QLabel *description = new QLabel(
-            QStringLiteral("Выберите локальный файл модели Whisper в формате whisper.cpp. ")
+            QStringLiteral("Выберите устройство распознавания и локальную модель Whisper. ")
             + QStringLiteral("Новая модель будет использована при следующем распознавании."), this);
         description->setWordWrap(true);
         layout->addWidget(description);
@@ -189,7 +191,11 @@ public:
         QPushButton *browse = new QPushButton(QStringLiteral("Обзор..."), modelRow);
         modelLayout->addWidget(m_model, 1);
         modelLayout->addWidget(browse);
-        form->addRow(QStringLiteral("Модель:"), modelRow);
+        form->addRow(QStringLiteral("Модель GPU/CPU:"), modelRow);
+        m_npu=new NpuSettingsWidget(this);
+        form->addRow(m_npu);
+        modelRow->setEnabled(m_npu->backend()!=QStringLiteral("npu"));
+        connect(m_npu,&NpuSettingsWidget::backendChanged,this,[modelRow](bool npu){modelRow->setEnabled(!npu);});
         m_keep = new QCheckBox(QStringLiteral("Постоянно держать модель в памяти"), this);
         m_keep->setChecked(QSettings(QStringLiteral("whisper-dictate"), QStringLiteral("whisper-hotkeyd"))
                                .value(QStringLiteral("keepModelInMemory"), false).toBool());
@@ -255,39 +261,54 @@ public:
         connect(m_keep,&QCheckBox::toggled,this,[this](bool on){m_keepHint->setText(on&&m_vad->isChecked()?QStringLiteral("Ускоряет начало распознавания. Занимает оперативную память, пока приложение запущено. Объём зависит от выбранной модели. При обработке пауз также сохраняется модель VAD."):QStringLiteral("Ускоряет начало распознавания. Занимает оперативную память, пока приложение запущено. Объём зависит от выбранной модели."));});
         connect(m_vad,&QCheckBox::toggled,this,[this](bool on){m_keepHint->setText(on&&m_keep->isChecked()?QStringLiteral("Ускоряет начало распознавания. Занимает оперативную память, пока приложение запущено. Объём зависит от выбранной модели. При обработке пауз также сохраняется модель VAD."):QStringLiteral("Ускоряет начало распознавания. Занимает оперативную память, пока приложение запущено. Объём зависит от выбранной модели."));});
         connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
+        connect(m_npu,&NpuSettingsWidget::checkingChanged,this,[buttons](bool checking){buttons->button(QDialogButtonBox::Save)->setEnabled(!checking);});
+        connect(m_npu,&NpuSettingsWidget::checkFinished,this,[this,buttons](bool ok){
+            const bool save=m_saveAfterCheck;m_saveAfterCheck=false;
+            if(ok&&save)buttons->button(QDialogButtonBox::Save)->click();
+        });
         connect(buttons, &QDialogButtonBox::accepted, this, [this]() {
             auto normalize=[](QString path){path=path.trimmed();if(path.startsWith(QStringLiteral("~/")))path=QDir::homePath()+path.mid(1);if(!QDir::isAbsolutePath(path))return QString();return QDir::cleanPath(path);};
             const QString path = normalize(m_model->text());
             const QString vadPath=normalize(m_vadPath->text());
-            if (path.isEmpty() || !QFileInfo(path).isFile() || !QFileInfo(path).isReadable()) {
+            const bool npu=m_npu->backend()==QStringLiteral("npu");
+            if (!npu&&(path.isEmpty() || !QFileInfo(path).isFile() || !QFileInfo(path).isReadable())) {
                 QMessageBox::warning(this, QStringLiteral("Файл не найден"),
                                      QStringLiteral("Выберите читаемый файл модели с абсолютным путём."));
                 return;
             }
             if(m_vad->isChecked()&&(vadPath.isEmpty()||!QFileInfo(vadPath).isFile()||!QFileInfo(vadPath).isReadable())){QMessageBox::warning(this,QStringLiteral("Файл VAD не найден"),QStringLiteral("Выберите читаемый файл модели VAD."));return;}
+            if(npu&&!m_npu->verified()){m_saveAfterCheck=true;m_npu->check();return;}
             QSettings settings(QStringLiteral("whisper-dictate"),
                                QStringLiteral("whisper-hotkeyd"));
             const QString oldModel=settings.value(QStringLiteral("modelPath"),modelPath()).toString();
             const QVariant oldKeep=settings.value(QStringLiteral("keepModelInMemory"),false);
             const QVariant oldVad=settings.value(QStringLiteral("vadEnabled"),false);
             const QVariant oldVadPath=settings.value(QStringLiteral("vadModelPath"),QString());
-            settings.setValue(QStringLiteral("modelPath"), path);
+            const QVariant oldBackend=settings.value(QStringLiteral("recognizerBackend"),QStringLiteral("auto"));
+            const QVariant oldNpuModel=settings.value(QStringLiteral("npuModelPath"),QString());
+            const QVariant oldNpuEnv=settings.value(QStringLiteral("npuEnv"),defaultNpuEnv());
+            settings.setValue(QStringLiteral("modelPath"),npu?oldModel:path);
+            settings.setValue(QStringLiteral("recognizerBackend"),m_npu->backend());
+            settings.setValue(QStringLiteral("npuModelPath"),m_npu->modelPath());
+            settings.setValue(QStringLiteral("npuEnv"),m_npu->envPath());
+            settings.remove(QStringLiteral("npuPython"));
             settings.setValue(QStringLiteral("keepModelInMemory"),m_keep->isChecked());
             settings.setValue(QStringLiteral("vadEnabled"),m_vad->isChecked());
             settings.setValue(QStringLiteral("vadModelPath"),vadPath.isEmpty()?m_vadPath->text().trimmed():vadPath);
             settings.sync();
             if(settings.status()!=QSettings::NoError){
                 settings.setValue(QStringLiteral("modelPath"),oldModel);settings.setValue(QStringLiteral("keepModelInMemory"),oldKeep);
-                settings.setValue(QStringLiteral("vadEnabled"),oldVad);settings.setValue(QStringLiteral("vadModelPath"),oldVadPath);settings.sync();
+                settings.setValue(QStringLiteral("vadEnabled"),oldVad);settings.setValue(QStringLiteral("vadModelPath"),oldVadPath);
+                settings.setValue(QStringLiteral("recognizerBackend"),oldBackend);settings.setValue(QStringLiteral("npuModelPath"),oldNpuModel);settings.setValue(QStringLiteral("npuEnv"),oldNpuEnv);settings.sync();
                 QMessageBox::critical(this,QStringLiteral("Ошибка сохранения"),QStringLiteral("Не удалось сохранить настройки."));return;
             }
-            emit settingsSaved(path,m_keep->isChecked(),m_vad->isChecked(),vadPath);
+            emit settingsSaved(npu?oldModel:path,m_keep->isChecked(),m_vad->isChecked(),vadPath,m_npu->backend(),m_npu->modelPath(),m_npu->envPath());
             accept();
         });
     }
 
 signals:
-    void settingsSaved(const QString &modelPath,bool keep,bool vadEnabled,const QString &vadModelPath);
+    void settingsSaved(const QString &modelPath,bool keep,bool vadEnabled,const QString &vadModelPath,const QString &backend,const QString &npuModel,const QString &npuEnv);
 
 private:
     QLineEdit *m_model = nullptr;
@@ -296,6 +317,8 @@ private:
     QPushButton *m_vadBrowse=nullptr;
     QComboBox *m_vadModels=nullptr;
     QLabel *m_keepHint=nullptr,*m_vadHint=nullptr;
+    NpuSettingsWidget *m_npu=nullptr;
+    bool m_saveAfterCheck=false;
 };
 
 class OverlayWidget : public QWidget
@@ -521,8 +544,8 @@ public:
     void setRecognizerState(const QString &state,bool keep,const QString &path,const QString &error,bool pending=false)
     { m_modelState=state;m_keep=keep;m_modelName=QFileInfo(path).completeBaseName();m_modelError=error;m_settingsPending=pending;refreshStatus(); }
     void setStage(const QString &stage){m_stage=stage;refreshStatus();}
-    void setResourceMetrics(const QString &cpu,const QString &ram,const QStringList &gpu)
-    {m_resourceCpu=cpu;m_resourceRam=ram;m_resourceGpu=gpu;refreshStatus();}
+    void setResourceMetrics(const QString &cpu,const QString &ram,const QStringList &gpu,const QStringList &npu)
+    {m_resourceCpu=cpu;m_resourceRam=ram;m_resourceGpu=gpu;m_resourceNpu=npu;refreshStatus();}
 
 private:
     void showFileDialog()
@@ -545,7 +568,7 @@ private:
         connect(m_settings, &QObject::destroyed, this, [this]() {
             m_settings = nullptr;
         });
-        connect(m_settings,&SettingsDialog::settingsSaved,this,[this](const QString &path,bool keep,bool vad,const QString &vadPath){emit settingsApplied(path,keep,vad,vadPath);});
+        connect(m_settings,&SettingsDialog::settingsSaved,this,[this](const QString &path,bool keep,bool vad,const QString &vadPath,const QString &backend,const QString &npuModel,const QString &npuEnv){emit settingsApplied(path,keep,vad,vadPath,backend,npuModel,npuEnv);});
         m_settings->show();
     }
 
@@ -580,6 +603,7 @@ private:
         tooltip+=QStringLiteral("\n────────\nCPU: ")+m_resourceCpu+
                  QStringLiteral("\nRAM: ")+m_resourceRam;
         for(const QString &row:m_resourceGpu)tooltip+=QStringLiteral("\n")+row;
+        for(const QString &row:m_resourceNpu)tooltip+=QStringLiteral("\n")+row;
         if(tooltip!=m_lastTooltip){m_tray->setToolTip(tooltip);m_lastTooltip=tooltip;}
         renderIcon();
     }
@@ -599,7 +623,7 @@ private:
     }
 
 signals:
-    void settingsApplied(const QString &modelPath,bool keep,bool vadEnabled,const QString &vadModelPath);
+    void settingsApplied(const QString &modelPath,bool keep,bool vadEnabled,const QString &vadModelPath,const QString &backend,const QString &npuModel,const QString &npuEnv);
     void quitRequested();
 
 private:
@@ -619,6 +643,7 @@ private:
     QString m_modelState=QStringLiteral("Unloaded"),m_modelName,m_modelError,m_hotkeyText,m_stage;
     QString m_resourceCpu=QStringLiteral("…"),m_resourceRam=QStringLiteral("н/д"),m_lastTooltip;
     QStringList m_resourceGpu{QStringLiteral("GPU: н/д")};
+    QStringList m_resourceNpu{QStringLiteral("NPU: …")};
 };
 
 // --- контроллер диктовки ------------------------------------------------
@@ -637,7 +662,12 @@ public:
         m_desiredKeep=recognizerSettings.value(QStringLiteral("keepModelInMemory"),false).toBool();
         m_desiredVad=recognizerSettings.value(QStringLiteral("vadEnabled"),false).toBool();
         m_desiredVadPath=recognizerSettings.value(QStringLiteral("vadModelPath"),QString()).toString();
+        m_desiredBackend=recognizerSettings.value(QStringLiteral("recognizerBackend"),QStringLiteral("auto")).toString();
+        m_desiredNpuModel=recognizerSettings.value(QStringLiteral("npuModelPath"),QString()).toString();
+        m_desiredNpuEnv=npuEnvFromPythonPath(recognizerSettings.value(QStringLiteral("npuPython")).toString());
+        if(m_desiredNpuEnv.isEmpty())m_desiredNpuEnv=recognizerSettings.value(QStringLiteral("npuEnv"),defaultNpuEnv()).toString();
         m_appliedModel=m_desiredModel;
+        m_appliedBackend=m_desiredBackend;m_appliedNpuModel=m_desiredNpuModel;m_appliedNpuEnv=m_desiredNpuEnv;
         m_appliedKeep=m_desiredKeep;m_appliedVad=m_desiredVad;m_appliedVadPath=m_desiredVadPath;
         connect(m_recognizer, &RecognizerService::completed, this,
                 [this](bool ok, bool empty, const QString &, const QString &message) {
@@ -652,9 +682,17 @@ public:
             if(m_state==State::Transcribing&&state==QStringLiteral("Ready"))m_operationStage=m_jobVad?QStringLiteral("PreparingSpeech"):QStringLiteral("Decoding");
             if(m_state==State::FileTranscribing&&state==QStringLiteral("Ready")){m_operationStage=m_jobVad?QStringLiteral("PreparingSpeech"):QStringLiteral("Decoding");emit operationStageChanged(m_operationStage);QString label=m_jobVad?QStringLiteral("Обработка пауз"):QStringLiteral("Распознавание речи");emit fileProgressChanged(-1,label);}
             if(state==QStringLiteral("Error")&&m_state==State::Recording)m_recordingRecognizerFailed=true;
-            if(state==QStringLiteral("Error")&&m_state!=State::FileTranscribing&&!m_recognizerErrorNotified){m_recognizerErrorNotified=true;beep(QStringLiteral("beep_err"));notify(QStringLiteral("Ошибка распознавателя"),m_recognizer->errorMessage());}
+            if(state==QStringLiteral("Error")&&m_state!=State::FileTranscribing&&!m_recognizerErrorNotified){
+                m_recognizerErrorNotified=true;beep(QStringLiteral("beep_err"));notify(QStringLiteral("Ошибка распознавателя"),m_recognizer->errorMessage());
+                if(m_appliedBackend==QStringLiteral("npu")) {
+                    auto *problem=new QMessageBox(QMessageBox::Warning,QStringLiteral("NPU недоступен"),
+                        m_recognizer->errorMessage().section(QLatin1Char('\n'),0,0),QMessageBox::Ok);
+                    problem->setInformativeText(QStringLiteral("Откройте настройки → Проверить NPU. Для продолжения работы можно выбрать GPU."));
+                    problem->setDetailedText(m_recognizer->errorMessage());problem->setAttribute(Qt::WA_DeleteOnClose);problem->open();
+                }
+            }
             else if(state!=QStringLiteral("Error"))m_recognizerErrorNotified=false;
-            emit recognizerChanged(state,m_desiredKeep,m_desiredModel,m_recognizer->errorMessage(),m_settingsPending);
+            emit recognizerChanged(state,m_desiredKeep,m_desiredBackend==QStringLiteral("npu")?m_desiredNpuModel:m_desiredModel,m_recognizer->errorMessage(),m_settingsPending);
             emit operationStageChanged(m_operationStage);
         });
         connect(m_recognizer,&RecognizerService::processesChanged,this,[this](){publishProcessRoots();});
@@ -676,7 +714,7 @@ public:
         connect(m_recognizer,&RecognizerService::progressReceived,this,[this](int){
             if(m_state==State::Transcribing&&m_jobVad){m_operationStage=QStringLiteral("Decoding");emit operationStageChanged(m_operationStage);}
         });
-        m_recognizer->applySettings(m_desiredModel,m_desiredKeep,m_desiredVad,m_desiredVadPath);
+        m_recognizer->applySettings(m_desiredModel,m_desiredKeep,m_desiredVad,m_desiredVadPath,m_desiredBackend,m_desiredNpuModel,m_desiredNpuEnv);
         m_parec = new QProcess(this);
         m_ffmpeg = new QProcess(this);
 
@@ -731,19 +769,20 @@ public:
         });
     }
 
-    void applySettings(const QString &model,bool keep,bool vad,const QString &vadPath)
+    void applySettings(const QString &model,bool keep,bool vad,const QString &vadPath,const QString &backend,const QString &npuModel,const QString &npuEnv)
     {
         m_desiredModel=model;m_desiredKeep=keep;m_desiredVad=vad;m_desiredVadPath=vadPath;
+        m_desiredBackend=backend;m_desiredNpuModel=npuModel;m_desiredNpuEnv=npuEnv;
         if(m_state==State::Idle&&!m_fileSelectionActive){m_settingsPending=true;applyDesiredSettings();}
         else m_settingsPending=true;
         emit busyChanged(m_state!=State::Idle,m_state==State::Transcribing);
-        emit recognizerChanged(m_recognizer->modelState(),m_desiredKeep,m_desiredModel,m_recognizer->errorMessage(),m_settingsPending);
+        emit recognizerChanged(m_recognizer->modelState(),m_desiredKeep,m_desiredBackend==QStringLiteral("npu")?m_desiredNpuModel:m_desiredModel,m_recognizer->errorMessage(),m_settingsPending);
         emit operationStageChanged(m_operationStage);
         publishProcessRoots();
     }
 
     void publishCurrentState()
-    { emit recognizerChanged(m_recognizer->modelState(),m_desiredKeep,m_desiredModel,m_recognizer->errorMessage(),m_settingsPending);publishProcessRoots(); }
+    { emit recognizerChanged(m_recognizer->modelState(),m_desiredKeep,m_desiredBackend==QStringLiteral("npu")?m_desiredNpuModel:m_desiredModel,m_recognizer->errorMessage(),m_settingsPending);publishProcessRoots(); }
 
     // Вызывается по нажатию горячей клавиши: начать/остановить диктовку.
     void toggle()
@@ -769,7 +808,7 @@ public:
     bool startFileTranscription(const QString &source,const QString &destination,bool overwriteConfirmed)
     {
         if(m_state!=State::Idle||!m_fileSelectionActive||m_recognizer->requestActive())return false;
-        m_fileSource=source;m_jobModel=m_appliedModel;m_jobKeep=m_appliedKeep;m_jobVad=m_appliedVad;
+        m_fileSource=source;m_jobModel=m_appliedBackend==QStringLiteral("npu")?m_appliedNpuModel:m_appliedModel;m_jobKeep=m_appliedKeep;m_jobVad=m_appliedVad;
         m_fileSelectionActive=false;m_state=State::FileTranscribing;m_operationStage=QStringLiteral("Проверка файла");
         emit fileStateChanged(true,true,false);setOverlay();
         const bool started=m_fileTranscription->start(source,destination,m_jobKeep,hotwordPrompt(),overwriteConfirmed);
@@ -797,8 +836,9 @@ private:
     {
         if(m_settingsPending){
             m_appliedModel=m_desiredModel;m_appliedKeep=m_desiredKeep;m_appliedVad=m_desiredVad;m_appliedVadPath=m_desiredVadPath;
-            m_jobModel=m_appliedModel;m_jobKeep=m_appliedKeep;m_jobVad=m_appliedVad;
-            m_recognizer->applySettings(m_appliedModel,m_appliedKeep,m_appliedVad,m_appliedVadPath);
+            m_appliedBackend=m_desiredBackend;m_appliedNpuModel=m_desiredNpuModel;m_appliedNpuEnv=m_desiredNpuEnv;
+            m_jobModel=m_appliedBackend==QStringLiteral("npu")?m_appliedNpuModel:m_appliedModel;m_jobKeep=m_appliedKeep;m_jobVad=m_appliedVad;
+            m_recognizer->applySettings(m_appliedModel,m_appliedKeep,m_appliedVad,m_appliedVadPath,m_appliedBackend,m_appliedNpuModel,m_appliedNpuEnv);
             m_settingsPending=false;
         }
     }
@@ -810,7 +850,7 @@ private:
         m_overlay->setDisplay(tr);
         m_overlay->setVisible(active);
         emit busyChanged(active, tr);
-        emit recognizerChanged(m_recognizer->modelState(),m_desiredKeep,m_desiredModel,m_recognizer->errorMessage(),m_settingsPending);
+        emit recognizerChanged(m_recognizer->modelState(),m_desiredKeep,m_desiredBackend==QStringLiteral("npu")?m_desiredNpuModel:m_desiredModel,m_recognizer->errorMessage(),m_settingsPending);
         emit operationStageChanged(m_operationStage);
         publishProcessRoots();
     }
@@ -835,7 +875,7 @@ private:
             notify(QStringLiteral("Ошибка записи"), QStringLiteral("Предыдущая запись ещё завершается"));
             return;
         }
-        m_jobModel=m_appliedModel;m_jobVad=m_appliedVad;m_jobKeep=m_appliedKeep;
+        m_jobModel=m_appliedBackend==QStringLiteral("npu")?m_appliedNpuModel:m_appliedModel;m_jobVad=m_appliedVad;m_jobKeep=m_appliedKeep;
         m_state = State::Recording;
         setOverlay();
         beep(QStringLiteral("beep_start"));
@@ -1010,7 +1050,7 @@ private:
     void transcribe()
     {
         const QString selectedModel = m_jobModel;
-        if (!QFileInfo(selectedModel).isFile() || !QFileInfo(selectedModel).isReadable()) {
+        if (m_appliedBackend!=QStringLiteral("npu")&&(!QFileInfo(selectedModel).isFile() || !QFileInfo(selectedModel).isReadable())) {
             logMsg(QStringLiteral("ОШИБКА: файл модели не найден/не читается: ") + selectedModel);
             finishFailure(QStringLiteral("Выбранный файл модели не найден или не читается"));
             return;
@@ -1092,6 +1132,8 @@ private:
     RecognizerService *m_recognizer = nullptr;
     FileTranscription *m_fileTranscription=nullptr;
     QString m_desiredModel,m_desiredVadPath;
+    QString m_desiredBackend,m_desiredNpuModel,m_desiredNpuEnv;
+    QString m_appliedBackend,m_appliedNpuModel,m_appliedNpuEnv;
     QString m_appliedModel,m_jobModel;
     QString m_appliedVadPath;
     bool m_desiredKeep=false,m_desiredVad=false,m_settingsPending=false,m_fileSelectionActive=false,m_quitting=false;

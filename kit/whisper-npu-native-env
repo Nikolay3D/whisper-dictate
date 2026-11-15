@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+# Автономное окружение NPU: нативный OpenVINO GenAI, без Python.
+set -euo pipefail
+ENV_DIR="${WHISPER_NPU_ENV:-$HOME/.local/share/whisper/npu-native}"
+VERSION="2026.4.1"
+MODEL_REPO="${WHISPER_NPU_MODEL_REPO:-OpenVINO/whisper-tiny-int8-ov}"
+MODEL_DIR="${WHISPER_NPU_MODEL_DIR:-$HOME/.local/share/whisper/models/whisper-tiny-int8-ov}"
+WORK_DIR=""
+trap 'if [ -n "$WORK_DIR" ]; then rm -rf -- "$WORK_DIR"; fi' EXIT
+fail(){ echo "ОШИБКА: $*" >&2; exit 1; }
+check(){
+    [ -s "$ENV_DIR/runtime/lib/intel64/libopenvino_genai.so" ] || { echo "Нативное окружение NPU не подготовлено: $ENV_DIR"; return 1; }
+    echo "Нативный OpenVINO GenAI готов: $ENV_DIR. Python не используется."
+}
+action="${1:-install}"
+if [ $# -gt 0 ]; then shift; fi
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --env) ENV_DIR="${2:?--env требует путь}"; shift 2 ;;
+        --repo) MODEL_REPO="${2:?--repo требует ID}"; shift 2 ;;
+        --dir) MODEL_DIR="${2:?--dir требует путь}"; shift 2 ;;
+        --help|-h) action=help; shift ;;
+        *) fail "неизвестный параметр $1" ;;
+    esac
+done
+case "$action" in
+install)
+    if check >/dev/null 2>&1; then check; exit 0; fi
+    [[ "$ENV_DIR" = /* ]] || fail "нужен абсолютный путь окружения"
+    [ ! -e "$ENV_DIR" ] || fail "папка уже существует и не содержит нативный runtime; выберите другую папку. Существующие файлы сохранены: $ENV_DIR"
+    [ "$(uname -m)" = x86_64 ] || fail "этот пакет предназначен для x86_64 Linux"
+    mkdir -p "$(dirname "$ENV_DIR")"
+    WORK_DIR=$(mktemp -d "$(dirname "$ENV_DIR")/npu-native-build.XXXXXX")
+    url="https://storage.openvinotoolkit.org/repositories/openvino_genai/packages/$VERSION/linux/openvino_genai_ubuntu24_${VERSION}.0_x86_64.tar.gz"
+    echo "Скачиваю C++ OpenVINO GenAI $VERSION (около 130 МБ)"
+    curl -fL --retry 2 --connect-timeout 20 --max-time 600 "$url" -o "$WORK_DIR/runtime.tar.gz"
+    curl -fsSL --max-time 60 "$url.sha256" -o "$WORK_DIR/checksum"
+    expected=$(awk 'NR==1 {print $1}' "$WORK_DIR/checksum")
+    [[ "$expected" =~ ^[[:xdigit:]]{64}$ ]] || fail "неверная контрольная сумма поставщика"
+    actual=$(sha256sum "$WORK_DIR/runtime.tar.gz");actual=${actual%% *}
+    [ "$actual" = "$expected" ] || fail "контрольная сумма архива не совпала"
+    mkdir "$WORK_DIR/unpacked"
+    tar -xzf "$WORK_DIR/runtime.tar.gz" -C "$WORK_DIR/unpacked" --strip-components=1 \
+        --exclude='*/python' --exclude='*/python/*' --exclude='*/samples/python*'
+    [ -s "$WORK_DIR/unpacked/runtime/lib/intel64/libopenvino_genai.so" ] || fail "архив не содержит C++ runtime"
+    mv -T "$WORK_DIR/unpacked" "$ENV_DIR"
+    check
+    echo "Для приложения также нужен собранный whisper-npu-native; при сборке CMake укажите CMAKE_PREFIX_PATH=$ENV_DIR/runtime/cmake"
+    ;;
+check) check ;;
+path) echo "$ENV_DIR" ;;
+model)
+    [[ "$MODEL_REPO" =~ ^[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+$ ]] || fail "неверный ID модели"
+    meta=$(curl -fsSL --retry 2 --max-time 60 "https://huggingface.co/api/models/$MODEL_REPO")
+    revision=$(printf '%s' "$meta" | sed -n 's/.*"sha":[[:space:]]*"\([a-f0-9]\{40\}\)".*/\1/p')
+    [[ "$revision" =~ ^[a-f0-9]{40}$ ]] || fail "не удалось определить ревизию модели"
+    files=$(printf '%s' "$meta" | tr ',' '\n' | sed -n 's/.*"rfilename":[[:space:]]*"\([^"]*\)".*/\1/p')
+    [ -n "$files" ] || fail "нет списка файлов модели"
+    mkdir -p "$MODEL_DIR"
+    while IFS= read -r name; do
+        [[ "$name" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$ ]] || continue
+        case "$name" in *.md) continue ;; esac
+        [ -s "$MODEL_DIR/$name" ] && continue
+        echo "Скачиваю $name"
+        curl -fL --retry 2 --connect-timeout 20 --max-time 600 \
+            "https://huggingface.co/$MODEL_REPO/resolve/$revision/$name" -o "$MODEL_DIR/$name.part"
+        mv -f "$MODEL_DIR/$name.part" "$MODEL_DIR/$name"
+    done <<< "$files"
+    for name in openvino_encoder_model openvino_decoder_model openvino_tokenizer openvino_detokenizer; do
+        for ext in xml bin; do [ -s "$MODEL_DIR/$name.$ext" ] || fail "модель неполная: нет $name.$ext"; done
+    done
+    printf '%s\n%s\n' "$MODEL_REPO" "$revision" > "$MODEL_DIR/source-revision.txt"
+    echo "Модель готова: $MODEL_DIR"
+    ;;
+help|--help|-h) echo 'whisper-npu-env install|check|model|path [--env DIR] [--repo MODEL] [--dir DIR]. Нативный C++ runtime, без Python.' ;;
+*) fail "неизвестная команда $action (см. --help)" ;;
+esac

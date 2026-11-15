@@ -25,6 +25,11 @@
 использование памяти. Whisper использует доступный GPU; без GPU работает на CPU.
 Размер файла модели не является оценкой полного RSS.
 
+Режим `recognizerBackend=npu` использует отдельные `npuModelPath` (папка IR)
+и `npuEnv` (нативные библиотеки OpenVINO GenAI; Python не нужен). Он проверяется при старте даже без keep и не включает GPU→CPU
+fallback. Подготовка окружения и модели, диагностика и ограничения:
+[Intel NPU](10_npu.md).
+
 При ошибке загрузки/прогрева/декодирования, таймауте или неожиданном выходе GPU-worker
 сервис один раз запускает новый worker с `useGpu=false`. Незавершённая запись или
 текущий чанк повторяется с прежними путями и prompt, новым generation/requestId;
@@ -53,7 +58,8 @@
 
 ### Протокол
 
-Daemon посылает `load` (generation, modelPath, vadEnabled, vadModelPath, useGpu), затем
+Daemon посылает `load` (generation, modelPath, vadEnabled, vadModelPath, useGpu,
+backend, npuModelPath, npuEnv), затем
 worker отвечает `ready`. Каждое `transcribe` содержит generation, уникальный
 requestId, audioPath, outputBase, language, prompt и threads. Ответы: `progress`,
 `result` (status `ok`/`empty`, textPath, reason), `error` (stage, message,
@@ -83,7 +89,7 @@ JSON-lines, диагностика направляется в stderr. Точн�
 | Направление | Тип | Обязательные поля сверх `protocol: 1`, `type` |
 |---|---|---|
 | Демон → worker | `load` | положительный целый `generation`, абсолютный `modelPath`, bool `vadEnabled`, `vadModelPath` (пустая строка при выключенном VAD), bool `useGpu` (по умолчанию true) |
-| Worker → демон | `ready` | те же модельные поля и generation, `backend="gpu"` при разрешённом и обнаруженном GPU, иначе `"cpu"`, целый `loadMs >= 0` |
+| Worker → демон | `ready` | те же модельные поля и generation, `backend="npu"` для явно выбранного NPU, иначе `"gpu"` при разрешённом и обнаруженном GPU или `"cpu"`, целый `loadMs >= 0` |
 | Демон → worker | `transcribe` | generation, UUID `requestId`, абсолютные `audioPath`, `outputBase` без `.txt`, `language="ru"`, строка `prompt`, целый `threads >= 1` |
 | Worker → демон | `progress` | generation, requestId, целый percent 0–100 |
 | Worker → демон | `result` | generation, requestId, `status="ok"|"empty"`, `textPath=outputBase+".txt"`, причина |

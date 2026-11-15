@@ -17,6 +17,7 @@
 | `wl-clipboard` | кладёт текст в буфер обмена |
 | `ggml-large-v3-turbo-q8_0.bin` | модель Whisper large-v3-turbo, 8-бит, 874 МБ |
 | `whisper-dictate` | скрипт-«кнопка»: бипы, запись, запуск движка |
+| `whisper-npu-native-env` | нативное C++ окружение и модель для Intel NPU (необязательно) |
 | `beep_*.wav` | звуковые подсказки начала/конца записи |
 
 ### Алгоритм скрипта
@@ -118,6 +119,7 @@ curl -L -o ~/.local/share/whisper/models/ggml-large-v3-turbo-q8_0.bin \
 | Бэкенды | `/usr/lib/ggml/` |
 | Модель | `~/.local/share/whisper/models/ggml-large-v3-turbo-q8_0.bin` |
 | Скрипт | `~/.local/bin/whisper-dictate` |
+| Окружение NPU (необязательно) | `~/.local/share/whisper/npu-native/` |
 | Звуки | `~/.local/share/whisper/beep_*.wav` |
 | Записи/текст/история | `~/.local/share/whisper/tmp/` |
 | Подробная инструкция | `~/.local/share/whisper/README.md` |
