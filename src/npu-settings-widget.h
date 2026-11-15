@@ -7,7 +7,11 @@
 class QComboBox;
 class QLineEdit;
 class QPushButton;
-class QTextEdit;
+class QPlainTextEdit;
+class QDialog;
+class QLabel;
+class QProgressBar;
+class QToolButton;
 
 class NpuSettingsWidget : public QWidget
 {
@@ -30,11 +34,18 @@ signals:
 private:
     void finish(bool ok,const QString &message);
     void finishPrepare(bool ok,const QString &message);
+    void setBusy(bool busy);
+    void setStatus(const QString &title,const QString &description,int icon,bool busy=false);
+    void showDetails();
     QComboBox *m_backend;
     QLineEdit *m_model,*m_env;
-    QPushButton *m_check,*m_prepare;
-    QTextEdit *m_report;
-    QWidget *m_options;
+    QPushButton *m_check,*m_prepare,*m_chooseModel,*m_detailsButton;
+    QPlainTextEdit *m_report;
+    QLabel *m_title,*m_description,*m_icon,*m_modelName;
+    QProgressBar *m_progress;
+    QToolButton *m_advancedToggle;
+    QDialog *m_detailsDialog;
+    QWidget *m_options,*m_advanced;
     QProcess m_probe,m_setup;
     QTimer m_timeout,m_setupTimeout;
     bool m_verified=false,m_checking=false,m_preparing=false;

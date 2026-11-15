@@ -37,11 +37,13 @@
 #include <QElapsedTimer>
 #include <QDialog>
 #include <QDialogButtonBox>
+#include <QScrollArea>
 #include <QFileDialog>
 #include <functional>
 #include "file-transcription.h"
 #include "file-transcription-dialog.h"
 #include <QFormLayout>
+#include <QGroupBox>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QLineEdit>
@@ -173,17 +175,31 @@ public:
         : QDialog(parent)
     {
         setWindowTitle(QStringLiteral("Настройки Whisper Dictation"));
-        setMinimumWidth(620);
+        setMinimumSize(580,480);
+        resize(680,740);
 
-        QVBoxLayout *layout = new QVBoxLayout(this);
+        auto *outer = new QVBoxLayout(this);
+        outer->setContentsMargins(20,20,20,16);outer->setSpacing(16);
+        auto *scroll=new QScrollArea(this);scroll->setWidgetResizable(true);scroll->setFrameShape(QFrame::NoFrame);
+        scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        auto *content=new QWidget(scroll);scroll->setWidget(content);outer->addWidget(scroll,1);
+        QVBoxLayout *layout = new QVBoxLayout(content);
+        layout->setContentsMargins(0,0,8,0);layout->setSpacing(16);
         QLabel *description = new QLabel(
-            QStringLiteral("Выберите устройство распознавания и локальную модель Whisper. ")
-            + QStringLiteral("Новая модель будет использована при следующем распознавании."), this);
+            QStringLiteral("Изменения применятся к следующему распознаванию."), this);
         description->setWordWrap(true);
         layout->addWidget(description);
         if(dictationBusy){QLabel *deferred=new QLabel(QStringLiteral("Изменения применятся после завершения текущей операции."),this);deferred->setWordWrap(true);layout->addWidget(deferred);}
 
-        QFormLayout *form = new QFormLayout();
+        auto *pauses = new QGroupBox(QStringLiteral("Сокращение пауз"), content);
+        auto *vadForm = new QFormLayout(pauses);
+        vadForm->setContentsMargins(16,20,16,16);vadForm->setSpacing(10);
+        layout->addWidget(pauses);
+
+        auto *recognition = new QGroupBox(QStringLiteral("Распознавание аудио"), content);
+        QFormLayout *form = new QFormLayout(recognition);
+        form->setContentsMargins(16,20,16,16);form->setSpacing(12);
+        layout->addWidget(recognition);
         QWidget *modelRow = new QWidget(this);
         QHBoxLayout *modelLayout = new QHBoxLayout(modelRow);
         modelLayout->setContentsMargins(0, 0, 0, 0);
@@ -191,18 +207,18 @@ public:
         QPushButton *browse = new QPushButton(QStringLiteral("Обзор..."), modelRow);
         modelLayout->addWidget(m_model, 1);
         modelLayout->addWidget(browse);
-        form->addRow(QStringLiteral("Модель GPU/CPU:"), modelRow);
         m_npu=new NpuSettingsWidget(this);
         form->addRow(m_npu);
-        modelRow->setEnabled(m_npu->backend()!=QStringLiteral("npu"));
-        connect(m_npu,&NpuSettingsWidget::backendChanged,this,[modelRow](bool npu){modelRow->setEnabled(!npu);});
-        m_keep = new QCheckBox(QStringLiteral("Постоянно держать модель в памяти"), this);
+        form->addRow(QStringLiteral("Модель:"), modelRow);
+        form->setRowVisible(modelRow,m_npu->backend()!=QStringLiteral("npu"));
+        connect(m_npu,&NpuSettingsWidget::backendChanged,this,[form,modelRow](bool npu){form->setRowVisible(modelRow,!npu);});
+        m_keep = new QCheckBox(QStringLiteral("Держать модель в памяти"), this);
         m_keep->setChecked(QSettings(QStringLiteral("whisper-dictate"), QStringLiteral("whisper-hotkeyd"))
                                .value(QStringLiteral("keepModelInMemory"), false).toBool());
-        m_keepHint = new QLabel(QStringLiteral("Ускоряет начало распознавания. Занимает оперативную память, пока приложение запущено. Объём зависит от выбранной модели."), this);
+        m_keepHint = new QLabel(QStringLiteral("Меньше ожидания между диктовками; модель занимает память до выхода из приложения."), this);
         m_keepHint->setWordWrap(true);
-        form->addRow(QString(), m_keep);
-        form->addRow(QString(), m_keepHint);
+        form->addRow(m_keep);
+        form->addRow(m_keepHint);
         m_vad = new QCheckBox(QStringLiteral("Сокращать длинные паузы в записи"), this);
         m_vad->setChecked(QSettings(QStringLiteral("whisper-dictate"), QStringLiteral("whisper-hotkeyd"))
                               .value(QStringLiteral("vadEnabled"), false).toBool());
@@ -219,22 +235,22 @@ public:
         m_vadModels->addItem(QStringLiteral("Другой файл…"),QString());
         for(int i=0;i<m_vadModels->count();++i)if(m_vadModels->itemData(i).toString()==savedVad){m_vadModels->setCurrentIndex(i);break;}
         m_vadBrowse = new QPushButton(QStringLiteral("Обзор..."), this);
-        QWidget *vadRow=new QWidget(this); QVBoxLayout *vadLayout=new QVBoxLayout(vadRow);vadLayout->setContentsMargins(0,0,0,0);QHBoxLayout *vadPick=new QHBoxLayout();vadPick->addWidget(m_vadModels,1);vadPick->addWidget(m_vadBrowse);vadLayout->addLayout(vadPick);vadLayout->addWidget(m_vadPath);
-        form->addRow(QString(),m_vad); form->addRow(QStringLiteral("Модель VAD:"),vadRow);
-        m_vadHint=new QLabel(QStringLiteral("VAD находит речь по всей записи и сокращает длинные паузы в начале, середине и конце. Короткие участки тишины около границ фраз сохраняются. Модель распознавания Whisper выбирается отдельно."),this);m_vadHint->setWordWrap(true);form->addRow(QString(),m_vadHint);
-        layout->addLayout(form);
+        QWidget *vadRow=new QWidget(this); QVBoxLayout *vadLayout=new QVBoxLayout(vadRow);vadLayout->setContentsMargins(0,0,0,0);QHBoxLayout *vadPick=new QHBoxLayout();vadPick->addWidget(m_vadModels,1);vadPick->addWidget(m_vadBrowse);vadLayout->addLayout(vadPick);m_vadPath->hide();m_vadModels->setToolTip(m_vadPath->text());
+        connect(m_vadPath,&QLineEdit::textChanged,m_vadModels,&QComboBox::setToolTip);
+        vadForm->addRow(m_vad);vadForm->addRow(QStringLiteral("Модель пауз:"),vadRow);
+        m_vadHint=new QLabel(QStringLiteral("Убирает длинные участки тишины перед распознаванием, сохраняя границы фраз."),this);m_vadHint->setWordWrap(true);vadForm->addRow(m_vadHint);
 
         QLabel *hint = new QLabel(
-            QStringLiteral("Текущая поставка: large-v3-turbo q8_0, около 874 МБ. ")
-            + QStringLiteral("Файл остаётся на компьютере и никуда не отправляется."), this);
+            QStringLiteral("Аудио и текст остаются на этом компьютере."), this);
         hint->setWordWrap(true);
         layout->addWidget(hint);
+        layout->addStretch();
 
         QDialogButtonBox *buttons = new QDialogButtonBox(
             QDialogButtonBox::Save | QDialogButtonBox::Cancel, this);
         buttons->button(QDialogButtonBox::Save)->setText(QStringLiteral("Сохранить"));
         buttons->button(QDialogButtonBox::Cancel)->setText(QStringLiteral("Отмена"));
-        layout->addWidget(buttons);
+        outer->addWidget(buttons);
 
         connect(browse, &QPushButton::clicked, this, [this]() {
             const QString selected = QFileDialog::getOpenFileName(
@@ -258,8 +274,14 @@ public:
         });
         connect(m_vad,&QCheckBox::toggled,this,[this](bool on){m_vadPath->setEnabled(on);m_vadBrowse->setEnabled(on);m_vadModels->setEnabled(on);});
         m_vad->toggled(m_vad->isChecked());
-        connect(m_keep,&QCheckBox::toggled,this,[this](bool on){m_keepHint->setText(on&&m_vad->isChecked()?QStringLiteral("Ускоряет начало распознавания. Занимает оперативную память, пока приложение запущено. Объём зависит от выбранной модели. При обработке пауз также сохраняется модель VAD."):QStringLiteral("Ускоряет начало распознавания. Занимает оперативную память, пока приложение запущено. Объём зависит от выбранной модели."));});
-        connect(m_vad,&QCheckBox::toggled,this,[this](bool on){m_keepHint->setText(on&&m_keep->isChecked()?QStringLiteral("Ускоряет начало распознавания. Занимает оперативную память, пока приложение запущено. Объём зависит от выбранной модели. При обработке пауз также сохраняется модель VAD."):QStringLiteral("Ускоряет начало распознавания. Занимает оперативную память, пока приложение запущено. Объём зависит от выбранной модели."));});
+        auto updateMemoryHint=[this](){
+            m_keepHint->setText(m_keep->isChecked()?(m_vad->isChecked()?
+                QStringLiteral("Whisper и модель пауз остаются в памяти до выхода из приложения."):
+                QStringLiteral("Меньше ожидания между диктовками; модель занимает память до выхода из приложения.")):
+                QStringLiteral("Модель освобождается после завершения операции."));
+        };
+        connect(m_keep,&QCheckBox::toggled,this,updateMemoryHint);
+        connect(m_vad,&QCheckBox::toggled,this,updateMemoryHint);updateMemoryHint();
         connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
         connect(m_npu,&NpuSettingsWidget::checkingChanged,this,[buttons](bool checking){buttons->button(QDialogButtonBox::Save)->setEnabled(!checking);});
         connect(m_npu,&NpuSettingsWidget::checkFinished,this,[this,buttons](bool ok){
