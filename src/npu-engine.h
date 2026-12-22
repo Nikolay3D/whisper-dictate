@@ -7,6 +7,8 @@
 
 // Нативные библиотеки OpenVINO GenAI; интерпретатор Python не нужен.
 QString defaultNpuEnv();
+QString gigaamModelPath();
+bool gigaamInstalled(const QString &device);
 bool npuNativeRuntimeReady(const QString &envDir);
 void configureNpuProcess(QProcess &process,const QString &envDir);
 // Директория окружения по старому сохранённому пути к интерпретатору;
@@ -23,9 +25,11 @@ public:
     static QString helperPath();
     static QString envError(const QString &envDir);
     bool load(const QString &envDir,const QString &model,QString &error);
+    bool loadGigaam(const QString &model,const QString &device,QString &error);
     bool decode(const std::vector<float> &samples,QStringList &lines,QString &error);
 private:
     bool receive(QJsonObject &message,int timeout,QString &error);
+    QString m_engineName=QStringLiteral("OpenVINO NPU");
     QProcess m_process;
     QByteArray m_buffer,m_stderr;
 };

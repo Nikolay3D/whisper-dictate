@@ -58,9 +58,9 @@ int main(int argc,char **argv)
     auto *details=widget.findChild<QPushButton *>(QStringLiteral("npuDetails"));
     auto *copy=widget.findChild<QPushButton *>(QStringLiteral("copyNpuReport"));
     if(!backend||!env||!model||!report||!prepare||!check||!title||!advanced||!details||!copy)return 2;
-    if(widget.backend()!=QStringLiteral("auto")||env->text()!=defaultEnv)return 3;
+    if(widget.backend()!=QStringLiteral("gpu")||env->text()!=defaultEnv)return 3;
     QFile script(npuEnvScriptPath());if(!script.open(QIODevice::ReadOnly)||!script.readAll().contains("Автономное окружение"))return 4;
-    backend->setCurrentIndex(1);widget.resize(640,380);widget.show();app.processEvents();
+    backend->setCurrentIndex(backend->findData(QStringLiteral("npu")));widget.resize(640,380);widget.show();app.processEvents();
     if(advanced->isChecked()||env->isVisible()||report->isVisible())return 5;
     const QString envDir=dir.filePath(QStringLiteral("npu-env"));
     const QString modelDir=dir.filePath(QStringLiteral("whisper-large-v3-turbo-int8-ov"));QDir().mkpath(modelDir);

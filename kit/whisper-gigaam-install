@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# Установка модели и отдельного окружения без изменения системного Python.
+set -euo pipefail
+
+root="$HOME/.local/share/whisper"
+runtime="$root/gigaam-runtime"
+model="$root/models/gigaam-v4-rnnt"
+device="${1:-cpu}"
+case "$device" in
+    cpu|gpu|npu) ;;
+    *) echo "Использование: $0 [cpu|gpu|npu]" >&2; exit 2 ;;
+esac
+revision=ca06ac6f19de8e321a12e6a7804fc0975a04d293
+mkdir -p "$model"
+
+if [[ ! -x "$runtime/bin/python" ]]; then
+    uv venv --python 3.13 "$runtime"
+fi
+uv pip install --python "$runtime/bin/python" 'onnx-asr[cpu,hub]==0.13.0' 'onnxruntime==1.32.0'
+files=(config.json LICENSE.txt v4_rnnt_e2e_vocab.txt
+       v4_rnnt_encoder.int8.onnx v4_rnnt_e2e_decoder.int8.onnx v4_rnnt_e2e_joint.int8.onnx)
+if [[ "$device" != cpu ]]; then
+    uv pip install --python "$runtime/bin/python" 'openvino==2026.4.1'
+    files+=(v4_rnnt_encoder.fp16.onnx)
+fi
+if [[ "$device" == gpu ]]; then
+    files+=(v4_rnnt_e2e_decoder.fp16.onnx v4_rnnt_e2e_joint.fp16.onnx)
+fi
+HF_HUB_DOWNLOAD_TIMEOUT=90 "$runtime/bin/hf" download istupakov/gigaam-v4-onnx \
+    "${files[@]}" --revision "$revision" --local-dir "$model"

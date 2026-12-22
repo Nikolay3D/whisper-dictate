@@ -7,6 +7,7 @@
 #include <QDialogButtonBox>
 #include <QDir>
 #include <QFileDialog>
+#include <QSignalBlocker>
 #include <QFileInfo>
 #include <QFontDatabase>
 #include <QFormLayout>
@@ -45,9 +46,12 @@ NpuSettingsWidget::NpuSettingsWidget(QWidget *parent):QWidget(parent)
     QSettings settings(QStringLiteral("whisper-dictate"),QStringLiteral("whisper-hotkeyd"));
     auto *layout=new QVBoxLayout(this);layout->setContentsMargins(0,0,0,0);layout->setSpacing(12);layout->setAlignment(Qt::AlignTop);
     m_backend=new QComboBox(this);m_backend->setObjectName(QStringLiteral("recognizerBackend"));
-    m_backend->addItem(QStringLiteral("GPU — автоматически, с резервным CPU"),QStringLiteral("auto"));
-    m_backend->addItem(QStringLiteral("Intel NPU — OpenVINO"),QStringLiteral("npu"));
-    m_backend->setCurrentIndex(settings.value(QStringLiteral("recognizerBackend"),QStringLiteral("auto"))==QStringLiteral("npu")?1:0);
+    m_backend->addItem(QStringLiteral("Intel NPU"),QStringLiteral("npu"));
+    m_backend->addItem(QStringLiteral("GPU"),QStringLiteral("gpu"));
+    m_backend->addItem(QStringLiteral("CPU"),QStringLiteral("cpu"));
+    const QString savedBackend=settings.value(QStringLiteral("recognizerBackend"),QStringLiteral("auto")).toString();
+    const QString device=savedBackend.startsWith(QStringLiteral("gigaam-"))?savedBackend.mid(7):savedBackend;
+    m_backend->setCurrentIndex(device==QStringLiteral("auto")?1:qMax(0,m_backend->findData(device)));
     auto *form=new QFormLayout();form->addRow(QStringLiteral("Устройство:"),m_backend);layout->addLayout(form);
     m_options=new QWidget(this);auto *options=new QVBoxLayout(m_options);options->setContentsMargins(0,0,0,0);options->setSpacing(12);options->setAlignment(Qt::AlignTop);
 
@@ -55,8 +59,31 @@ NpuSettingsWidget::NpuSettingsWidget(QWidget *parent):QWidget(parent)
     m_model=new QLineEdit(settings.value(QStringLiteral("npuModelPath"),QString()).toString(),this);m_model->setObjectName(QStringLiteral("npuModelPath"));
     auto *modelRow=new QHBoxLayout();
     auto *modelLabel=new QLabel(QStringLiteral("Модель:"),this);modelRow->addWidget(modelLabel);
-    m_modelName=new QLabel(this);m_modelName->setTextFormat(Qt::PlainText);m_modelName->setWordWrap(true);m_modelName->setTextInteractionFlags(Qt::TextSelectableByMouse);
-    modelRow->addWidget(m_modelName,1);
+    m_gigaamSelected=savedBackend==QStringLiteral("gigaam-npu")&&gigaamInstalled(QStringLiteral("npu"));
+    m_models=new QComboBox(this);
+    m_models->setObjectName(QStringLiteral("npuModels"));
+    auto *models=m_models;
+    modelRow->addWidget(models,1);
+    auto refreshModels=[this,models](){
+        const QSignalBlocker blocker(models);
+        models->clear();
+        if(gigaamInstalled(QStringLiteral("npu")))
+            models->addItem(QStringLiteral("GigaAM v4 RNN-T (энкодер NPU, декодер CPU)"),gigaamModelPath());
+        const QDir root(QDir::home().filePath(QStringLiteral(".local/share/whisper/models")));
+        for(const auto &name:root.entryList(QDir::Dirs|QDir::NoDotAndDotDot,QDir::Name)) {
+            const QString path=root.filePath(name);
+            if(QFileInfo::exists(path+QStringLiteral("/openvino_encoder_model.xml"))&&
+               QFileInfo::exists(path+QStringLiteral("/openvino_decoder_model.xml")))
+                models->addItem(name,path);
+        }
+        const QString path=modelPath();
+        if(models->findData(path)<0)models->insertItem(0,path.isEmpty()?QStringLiteral("Не выбрана"):QDir(path).dirName(),path);
+        const QString selected=m_gigaamSelected?gigaamModelPath():path;
+        models->setCurrentIndex(models->findData(selected));
+        models->setToolTip(selected);
+    };
+    connect(m_model,&QLineEdit::textChanged,this,refreshModels);
+    refreshModels();
     m_chooseModel=new QPushButton(QStringLiteral("Выбрать…"),this);m_chooseModel->setObjectName(QStringLiteral("chooseNpuModel"));modelRow->addWidget(m_chooseModel);options->addLayout(modelRow);
     auto *hint=new QLabel(QStringLiteral("Первый запуск модели может занять несколько минут. Затем используется сохранённый кэш."),this);
     hint->setWordWrap(true);options->addWidget(hint);
@@ -110,12 +137,26 @@ NpuSettingsWidget::NpuSettingsWidget(QWidget *parent):QWidget(parent)
 
     auto changed=[this](){
         m_verified=false;
-        m_modelName->setText(modelPath().isEmpty()?QStringLiteral("Не выбрана"):QDir(modelPath()).dirName());
-        m_modelName->setToolTip(m_model->text());
         m_report->clear();m_detailsButton->hide();m_detailsDialog->hide();
         setStatus(QStringLiteral("Проверьте NPU"),QStringLiteral("Проверка покажет, готовы ли устройство и модель к запуску."),QStyle::SP_MessageBoxInformation);
     };
     connect(m_env,&QLineEdit::textChanged,this,changed);connect(m_model,&QLineEdit::textChanged,this,changed);changed();
+    auto updateModelControls=[this,card,hint](){
+        card->setVisible(!m_gigaamSelected);
+        m_chooseModel->setEnabled(!m_gigaamSelected);
+        m_advancedToggle->setVisible(!m_gigaamSelected);
+        m_advanced->setVisible(!m_gigaamSelected&&m_advancedToggle->isChecked());
+        hint->setVisible(!m_gigaamSelected);
+    };
+    updateModelControls();
+    connect(models,&QComboBox::activated,this,[this,models,changed,updateModelControls](int index){
+        const QString path=models->itemData(index).toString();
+        m_gigaamSelected=path==gigaamModelPath();
+        if(!m_gigaamSelected)m_model->setText(path);
+        models->setToolTip(path);
+        changed();
+        updateModelControls();
+    });
     connect(m_chooseModel,&QPushButton::clicked,this,[this](){
         const QString path=QFileDialog::getExistingDirectory(this,QStringLiteral("Модель OpenVINO Whisper"),m_model->text());if(!path.isEmpty())m_model->setText(path);
     });
@@ -170,7 +211,7 @@ void NpuSettingsWidget::setStatus(const QString &title,const QString &descriptio
 
 void NpuSettingsWidget::setBusy(bool busy)
 {
-    const QList<QWidget *> fields{m_backend,m_model,m_env,m_chooseModel,m_check,m_prepare};
+    const QList<QWidget *> fields{m_backend,m_models,m_model,m_env,m_chooseModel,m_check,m_prepare};
     for(QWidget *field:fields)field->setEnabled(!busy);
 }
 

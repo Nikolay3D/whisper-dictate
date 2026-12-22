@@ -24,6 +24,7 @@ set_source_files_properties(${NPU_ENV_SCRIPT} PROPERTIES QT_RESOURCE_ALIAS whisp
 
 add_executable(whisper-hotkeyd whisper-hotkeyd.cpp recognizer-worker.cpp recognizer-service.cpp resource-monitor.cpp audio-file-preparation.cpp file-transcription.cpp file-transcription-dialog.cpp npu-engine.cpp npu-settings-widget.cpp npu-metrics.cpp)
 qt_add_resources(whisper-hotkeyd npu-runtime PREFIX "/" FILES ${NPU_ENV_SCRIPT})
+qt_add_resources(whisper-hotkeyd gigaam-runtime PREFIX "/" FILES gigaam-runtime.py)
 
 target_compile_options(whisper-hotkeyd PRIVATE -Wall -Wextra)
 target_link_libraries(whisper-hotkeyd PRIVATE Qt6::Widgets KF6::GlobalAccel whisper)

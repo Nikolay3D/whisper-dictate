@@ -17,13 +17,28 @@
 `kit/whisper-dictate` остаётся отдельным сценарием записи и запуска `whisper-cli`.
 Настройки демона на него не распространяются.
 
-В настройках демона можно выбрать Intel NPU через OpenVINO GenAI. Режим работает в
-нативном C++ runtime `~/.local/share/whisper/npu-native`: OpenVINO GenAI
-и его библиотеки. Python для приложения не требуется. Кнопка «Подготовить
-окружение» создаёт его, «Проверить NPU» показывает проблемы и способы исправления.
-Модель OpenVINO скачивается командой `whisper-npu-env model`. Подробно — в
+В настройках демона сначала выберите устройство, затем модель для него.
+Файлы моделей лежат в `~/.local/share/whisper/models/`. Whisper GPU/CPU
+использует файлы GGML, Whisper NPU — папки OpenVINO.
+
+Для Whisper на NPU нужны библиотеки OpenVINO GenAI в `~/.local/share/whisper/npu-native`.
+«Проверить NPU» проверяет окружение и выбранную папку Whisper.
+Модель можно скачать командой `whisper-npu-env model`. Подробнее — в
 [быстром старте NPU](docs/11_try_npu.md) и [технической инструкции](docs/10_npu.md).
-По умолчанию используется GPU с резервным CPU.
+
+GigaAM v4 RNN-T распознаёт русский и английский в трёх режимах:
+
+- **NPU** — энкодер FP16 через OpenVINO, декодер и объединение INT8 на CPU.
+- **GPU** — все три графа FP16 через OpenVINO, требуется Intel OpenCL. OpenVINO
+  использует системный драйвер или пользовательский ICD
+  `~/.local/share/whisper/gigaam-gpu/icd/intel.icd`.
+- **CPU** — все три графа INT8 через ONNX Runtime.
+
+Для установки файлов GigaAM запустите `kit/whisper-gigaam-install cpu`,
+`kit/whisper-gigaam-install npu` или `kit/whisper-gigaam-install gpu`.
+Установщик использует `uv`, пишет веса в `~/.local/share/whisper/models/gigaam-v4-rnnt/`
+и готовит отдельное окружение `~/.local/share/whisper/gigaam-runtime/`.
+Длинное аудио обрабатывается отрезками до 30 секунд.
 
 ## Структура
 

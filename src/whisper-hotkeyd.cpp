@@ -51,6 +51,7 @@
 #include <QPushButton>
 #include <QCheckBox>
 #include <QComboBox>
+#include <QSignalBlocker>
 #include <QVBoxLayout>
 #include <QtMath>
 #include <chrono>
@@ -204,14 +205,49 @@ public:
         QHBoxLayout *modelLayout = new QHBoxLayout(modelRow);
         modelLayout->setContentsMargins(0, 0, 0, 0);
         m_model = new QLineEdit(modelPath(), modelRow);
-        QPushButton *browse = new QPushButton(QStringLiteral("Обзор..."), modelRow);
-        modelLayout->addWidget(m_model, 1);
+        m_model->hide();
+        auto *models=new QComboBox(modelRow);
+        auto *browse=new QPushButton(QStringLiteral("Обзор…"),modelRow);
+        modelLayout->addWidget(models,1);
         modelLayout->addWidget(browse);
         m_npu=new NpuSettingsWidget(this);
         form->addRow(m_npu);
-        form->addRow(QStringLiteral("Модель:"), modelRow);
-        form->setRowVisible(modelRow,m_npu->backend()!=QStringLiteral("npu"));
-        connect(m_npu,&NpuSettingsWidget::backendChanged,this,[form,modelRow](bool npu){form->setRowVisible(modelRow,!npu);});
+        form->addRow(QStringLiteral("Модель:"),modelRow);
+        const QSettings recognizerSettings(QStringLiteral("whisper-dictate"),QStringLiteral("whisper-hotkeyd"));
+        const bool selectedGigaam=recognizerSettings.value(QStringLiteral("recognizerBackend")).toString().startsWith(QStringLiteral("gigaam-"));
+        auto refreshModels=[this,models,browse,form,modelRow](bool preferGigaam){
+            const QSignalBlocker blocker(models);
+            const QString device=m_npu->backend();
+            form->setRowVisible(modelRow,device!=QStringLiteral("npu"));
+            models->clear();
+            if(device!=QStringLiteral("npu")&&gigaamInstalled(device)) {
+                const QString label=device==QStringLiteral("cpu")
+                    ?QStringLiteral("GigaAM v4 RNN-T INT8"):QStringLiteral("GigaAM v4 RNN-T FP16");
+                models->addItem(label,gigaamModelPath());
+            }
+            const QDir root(dataDir()+QStringLiteral("/models"));
+            for(const auto &file:root.entryList({QStringLiteral("ggml-*.bin")},QDir::Files|QDir::Readable,QDir::Name)) {
+                if(!file.startsWith(QStringLiteral("ggml-silero")))
+                    models->addItem(file,root.filePath(file));
+            }
+            const QString path=m_model->text();
+            if(models->findData(path)<0)models->addItem(QFileInfo(path).fileName(),path);
+            const int gigaam=preferGigaam?models->findData(gigaamModelPath()):-1;
+            models->setCurrentIndex(gigaam>=0?gigaam:models->findData(path));
+            models->setToolTip(models->currentData().toString());
+            browse->setEnabled(gigaam<0);
+        };
+        refreshModels(selectedGigaam);
+        connect(m_npu,&NpuSettingsWidget::backendChanged,this,[refreshModels,models](bool){
+            refreshModels(models->currentData().toString()==gigaamModelPath());
+        });
+        connect(models,&QComboBox::activated,this,[this,models,browse](int index){
+            const QString path=models->itemData(index).toString();
+            const bool gigaam=path==gigaamModelPath();
+            if(!gigaam)m_model->setText(path);
+            models->setToolTip(path);
+            browse->setEnabled(!gigaam);
+        });
         m_keep = new QCheckBox(QStringLiteral("Держать модель в памяти"), this);
         m_keep->setChecked(QSettings(QStringLiteral("whisper-dictate"), QStringLiteral("whisper-hotkeyd"))
                                .value(QStringLiteral("keepModelInMemory"), false).toBool());
@@ -252,13 +288,14 @@ public:
         buttons->button(QDialogButtonBox::Cancel)->setText(QStringLiteral("Отмена"));
         outer->addWidget(buttons);
 
-        connect(browse, &QPushButton::clicked, this, [this]() {
+        connect(browse, &QPushButton::clicked, this, [this,refreshModels]() {
             const QString selected = QFileDialog::getOpenFileName(
                 this, QStringLiteral("Выберите модель Whisper"),
                 QFileInfo(m_model->text()).absolutePath(),
                 QStringLiteral("Модели Whisper (*.bin);;Все файлы (*)"));
             if (!selected.isEmpty()) {
                 m_model->setText(selected);
+                refreshModels(false);
             }
         });
         connect(m_vadBrowse,&QPushButton::clicked,this,[this](){
@@ -288,18 +325,25 @@ public:
             const bool save=m_saveAfterCheck;m_saveAfterCheck=false;
             if(ok&&save)buttons->button(QDialogButtonBox::Save)->click();
         });
-        connect(buttons, &QDialogButtonBox::accepted, this, [this]() {
+        connect(buttons, &QDialogButtonBox::accepted, this, [this,models]() {
             auto normalize=[](QString path){path=path.trimmed();if(path.startsWith(QStringLiteral("~/")))path=QDir::homePath()+path.mid(1);if(!QDir::isAbsolutePath(path))return QString();return QDir::cleanPath(path);};
             const QString path = normalize(m_model->text());
             const QString vadPath=normalize(m_vadPath->text());
-            const bool npu=m_npu->backend()==QStringLiteral("npu");
-            if (!npu&&(path.isEmpty() || !QFileInfo(path).isFile() || !QFileInfo(path).isReadable())) {
+            const QString device=m_npu->backend();
+            const bool npu=device==QStringLiteral("npu");
+            const bool gigaam=npu?m_npu->gigaamSelected():models->currentData().toString()==gigaamModelPath();
+            const QString backend=gigaam?QStringLiteral("gigaam-")+device:device;
+            if(gigaam&&!gigaamInstalled(device)){
+                QMessageBox::warning(this,QStringLiteral("GigaAM недоступна"),QStringLiteral("Проверьте файлы модели и окружения GigaAM."));
+                return;
+            }
+            if (!npu&&!gigaam&&(path.isEmpty() || !QFileInfo(path).isFile() || !QFileInfo(path).isReadable())) {
                 QMessageBox::warning(this, QStringLiteral("Файл не найден"),
                                      QStringLiteral("Выберите читаемый файл модели с абсолютным путём."));
                 return;
             }
             if(m_vad->isChecked()&&(vadPath.isEmpty()||!QFileInfo(vadPath).isFile()||!QFileInfo(vadPath).isReadable())){QMessageBox::warning(this,QStringLiteral("Файл VAD не найден"),QStringLiteral("Выберите читаемый файл модели VAD."));return;}
-            if(npu&&!m_npu->verified()){m_saveAfterCheck=true;m_npu->check();return;}
+            if(npu&&!gigaam&&!m_npu->verified()){m_saveAfterCheck=true;m_npu->check();return;}
             QSettings settings(QStringLiteral("whisper-dictate"),
                                QStringLiteral("whisper-hotkeyd"));
             const QString oldModel=settings.value(QStringLiteral("modelPath"),modelPath()).toString();
@@ -309,8 +353,8 @@ public:
             const QVariant oldBackend=settings.value(QStringLiteral("recognizerBackend"),QStringLiteral("auto"));
             const QVariant oldNpuModel=settings.value(QStringLiteral("npuModelPath"),QString());
             const QVariant oldNpuEnv=settings.value(QStringLiteral("npuEnv"),defaultNpuEnv());
-            settings.setValue(QStringLiteral("modelPath"),npu?oldModel:path);
-            settings.setValue(QStringLiteral("recognizerBackend"),m_npu->backend());
+            settings.setValue(QStringLiteral("modelPath"),(npu||gigaam)?oldModel:path);
+            settings.setValue(QStringLiteral("recognizerBackend"),backend);
             settings.setValue(QStringLiteral("npuModelPath"),m_npu->modelPath());
             settings.setValue(QStringLiteral("npuEnv"),m_npu->envPath());
             settings.remove(QStringLiteral("npuPython"));
@@ -324,7 +368,7 @@ public:
                 settings.setValue(QStringLiteral("recognizerBackend"),oldBackend);settings.setValue(QStringLiteral("npuModelPath"),oldNpuModel);settings.setValue(QStringLiteral("npuEnv"),oldNpuEnv);settings.sync();
                 QMessageBox::critical(this,QStringLiteral("Ошибка сохранения"),QStringLiteral("Не удалось сохранить настройки."));return;
             }
-            emit settingsSaved(npu?oldModel:path,m_keep->isChecked(),m_vad->isChecked(),vadPath,m_npu->backend(),m_npu->modelPath(),m_npu->envPath());
+            emit settingsSaved(gigaam?gigaamModelPath():npu?oldModel:path,m_keep->isChecked(),m_vad->isChecked(),vadPath,backend,m_npu->modelPath(),m_npu->envPath());
             accept();
         });
     }
@@ -564,7 +608,7 @@ public:
     void setFileResult(bool ok,bool empty,bool cancelled,const QString &message,const QString &path,int saved){if(m_fileDialog)m_fileDialog->setResult(ok,empty,cancelled,message,path,saved);}
 
     void setRecognizerState(const QString &state,bool keep,const QString &path,const QString &error,bool pending=false)
-    { m_modelState=state;m_keep=keep;m_modelName=QFileInfo(path).completeBaseName();m_modelError=error;m_settingsPending=pending;refreshStatus(); }
+    { m_modelState=state;m_keep=keep;m_modelName=path==gigaamModelPath()?QStringLiteral("GigaAM v4 RNN-T"):QFileInfo(path).completeBaseName();m_modelError=error;m_settingsPending=pending;refreshStatus(); }
     void setStage(const QString &stage){m_stage=stage;refreshStatus();}
     void setResourceMetrics(const QString &cpu,const QString &ram,const QStringList &gpu,const QStringList &npu)
     {m_resourceCpu=cpu;m_resourceRam=ram;m_resourceGpu=gpu;m_resourceNpu=npu;refreshStatus();}
@@ -606,11 +650,11 @@ private:
         QString label;
         if(m_transcribing)label=m_fileOperation?QStringLiteral("Whisper: распознавание файла"):QStringLiteral("Whisper: распознавание");
         else if(m_active)label=QStringLiteral("Whisper: запись");
-        else if(m_keep&&m_modelState==QStringLiteral("Ready"))label=QStringLiteral("Whisper: модель готова — ")+m_modelName;
-        else if(m_modelState==QStringLiteral("Loading"))label=QStringLiteral("Whisper: загрузка модели — ")+m_modelName;
+        else if(m_keep&&m_modelState==QStringLiteral("Ready"))label=QStringLiteral("Распознаватель: модель готова — ")+m_modelName;
+        else if(m_modelState==QStringLiteral("Loading"))label=QStringLiteral("Распознаватель: загрузка модели — ")+m_modelName;
         else if(m_modelState==QStringLiteral("Unloading"))label=QStringLiteral("Whisper: освобождение модели");
         else if(m_modelState==QStringLiteral("Error"))label=QStringLiteral("Whisper: ошибка распознавателя")+(m_modelError.isEmpty()?QString():QStringLiteral(" — ")+m_modelError);
-        else label=QStringLiteral("Whisper: модель не загружена");
+        else label=QStringLiteral("Распознаватель: модель не загружена");
         m_status->setText(label);
         QString tooltip=label+QStringLiteral("\n")+m_hotkeyText;
         if(m_transcribing&&!m_stage.isEmpty()){
@@ -685,6 +729,7 @@ public:
         m_desiredVad=recognizerSettings.value(QStringLiteral("vadEnabled"),false).toBool();
         m_desiredVadPath=recognizerSettings.value(QStringLiteral("vadModelPath"),QString()).toString();
         m_desiredBackend=recognizerSettings.value(QStringLiteral("recognizerBackend"),QStringLiteral("auto")).toString();
+        if(m_desiredBackend.startsWith(QStringLiteral("gigaam-")))m_desiredModel=gigaamModelPath();
         m_desiredNpuModel=recognizerSettings.value(QStringLiteral("npuModelPath"),QString()).toString();
         m_desiredNpuEnv=npuEnvFromPythonPath(recognizerSettings.value(QStringLiteral("npuPython")).toString());
         if(m_desiredNpuEnv.isEmpty())m_desiredNpuEnv=recognizerSettings.value(QStringLiteral("npuEnv"),defaultNpuEnv()).toString();
@@ -1072,7 +1117,7 @@ private:
     void transcribe()
     {
         const QString selectedModel = m_jobModel;
-        if (m_appliedBackend!=QStringLiteral("npu")&&(!QFileInfo(selectedModel).isFile() || !QFileInfo(selectedModel).isReadable())) {
+        if (m_appliedBackend!=QStringLiteral("npu")&&!m_appliedBackend.startsWith(QStringLiteral("gigaam-"))&&(!QFileInfo(selectedModel).isFile() || !QFileInfo(selectedModel).isReadable())) {
             logMsg(QStringLiteral("ОШИБКА: файл модели не найден/не читается: ") + selectedModel);
             finishFailure(QStringLiteral("Выбранный файл модели не найден или не читается"));
             return;

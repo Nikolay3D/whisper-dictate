@@ -10,6 +10,7 @@
 #include <QStandardPaths>
 #include <QTemporaryDir>
 #include <cstdio>
+#include <unistd.h>
 
 QString defaultNpuEnv()
 {
@@ -43,6 +44,33 @@ QString bundled(const QString &resource,const QString &name)
     }
     return path;
 }
+}
+
+QString gigaamModelPath()
+{
+    return QDir::home().filePath(QStringLiteral(".local/share/whisper/models/gigaam-v4-rnnt"));
+}
+
+static QString gigaamPython()
+{
+    return QDir::home().filePath(QStringLiteral(".local/share/whisper/gigaam-runtime/bin/python"));
+}
+
+bool gigaamInstalled(const QString &device)
+{
+    if(!QFileInfo(gigaamPython()).isExecutable())return false;
+    const QDir folder(gigaamModelPath());
+    for(const char *name:{"config.json","v4_rnnt_encoder.int8.onnx","v4_rnnt_e2e_decoder.int8.onnx",
+                           "v4_rnnt_e2e_joint.int8.onnx","v4_rnnt_e2e_vocab.txt"}) {
+        const QFileInfo file(folder.filePath(QString::fromLatin1(name)));
+        if(!file.isFile()||!file.isReadable()||file.size()==0)return false;
+    }
+    if(device==QStringLiteral("cpu"))return true;
+    if(!QFileInfo(folder.filePath(QStringLiteral("v4_rnnt_encoder.fp16.onnx"))).isReadable())return false;
+    if(device==QStringLiteral("npu"))return QFileInfo(QStringLiteral("/dev/accel/accel0")).exists();
+    return device==QStringLiteral("gpu")&&
+        QFileInfo(folder.filePath(QStringLiteral("v4_rnnt_e2e_decoder.fp16.onnx"))).isReadable()&&
+        QFileInfo(folder.filePath(QStringLiteral("v4_rnnt_e2e_joint.fp16.onnx"))).isReadable();
 }
 
 QString NpuEngine::helperPath()
@@ -104,19 +132,19 @@ bool NpuEngine::receive(QJsonObject &message,int timeout,QString &error)
         if(at>=0) {
             QJsonParseError parse;
             const auto doc=QJsonDocument::fromJson(m_buffer.left(at),&parse);m_buffer.remove(0,at+1);
-            if(parse.error!=QJsonParseError::NoError||!doc.isObject()){error=QStringLiteral("Повреждён ответ OpenVINO NPU");return false;}
+            if(parse.error!=QJsonParseError::NoError||!doc.isObject()){error=QStringLiteral("Повреждён ответ распознавателя %1").arg(m_engineName);return false;}
             message=doc.object();
             if(message.value("ok").toBool())return true;
-            error=message.value("message").toString(QStringLiteral("Ошибка OpenVINO NPU"));return false;
+            error=message.value("message").toString(QStringLiteral("Ошибка распознавателя %1").arg(m_engineName));return false;
         }
         if(m_process.state()==QProcess::NotRunning) {
-            error=QStringLiteral("Процесс OpenVINO NPU завершился (код %1). Проверьте драйвер, совместимость модели и OpenVINO в настройках → Проверить NPU.\n%2")
-                .arg(m_process.exitCode()).arg(QString::fromUtf8(m_stderr));return false;
+            error=QStringLiteral("Процесс %1 завершился (код %2).\n%3")
+                .arg(m_engineName).arg(m_process.exitCode()).arg(QString::fromUtf8(m_stderr));return false;
         }
         m_process.waitForReadyRead(100);
     }
     m_process.kill();
-    error=QStringLiteral("OpenVINO NPU не ответил вовремя. Первый запуск компилирует модель; проверьте драйвер и модель через «Проверить NPU».");return false;
+    error=QStringLiteral("%1 не ответил вовремя.").arg(m_engineName);return false;
 }
 
 bool NpuEngine::load(const QString &envDir,const QString &model,QString &error)
@@ -130,15 +158,40 @@ bool NpuEngine::load(const QString &envDir,const QString &model,QString &error)
     QJsonObject response;return receive(response,900000,error);
 }
 
+bool NpuEngine::loadGigaam(const QString &model,const QString &device,QString &error)
+{
+    m_engineName=QStringLiteral("GigaAM (%1)").arg(device.toUpper());
+    const QString script=bundled(QStringLiteral(":/gigaam-runtime.py"),QStringLiteral("gigaam-runtime.py"));
+    if(script.isEmpty()||!gigaamInstalled(device)){
+        error=QStringLiteral("Не установлены модель или окружение GigaAM.");
+        return false;
+    }
+    if(device==QStringLiteral("gpu")) {
+        const QDir root(QDir::home().filePath(QStringLiteral(".local/share/whisper/gigaam-gpu")));
+        if(QFileInfo(root.filePath(QStringLiteral("icd/intel.icd"))).isFile()) {
+            auto environment=QProcessEnvironment::systemEnvironment();
+            environment.insert(QStringLiteral("OCL_ICD_VENDORS"),root.filePath(QStringLiteral("icd")));
+            const QString existing=environment.value(QStringLiteral("LD_LIBRARY_PATH"));
+            const QString libs=root.filePath(QStringLiteral("lib"));
+            environment.insert(QStringLiteral("LD_LIBRARY_PATH"),existing.isEmpty()?libs:libs+QLatin1Char(':')+existing);
+            m_process.setProcessEnvironment(environment);
+        }
+    }
+    m_process.start(gigaamPython(),{QStringLiteral("-I"),script,model,QString::number(getpid()),device.toUpper()});
+    if(!m_process.waitForStarted(5000)){error=m_process.errorString();return false;}
+    QJsonObject response;
+    return receive(response,110000,error);
+}
+
 bool NpuEngine::decode(const std::vector<float> &samples,QStringList &lines,QString &error)
 {
     const qint64 bytes=qint64(samples.size()*sizeof(float));
     const auto request=QJsonDocument(QJsonObject{{"sampleBytes",bytes}}).toJson(QJsonDocument::Compact)+'\n';
     // PCM идёт по pipe: при отмене на диске не остаётся дополнительной копии аудио.
-    if(m_process.write(request)!=request.size()||m_process.write(reinterpret_cast<const char *>(samples.data()),bytes)!=bytes){error=QStringLiteral("Не удалось передать аудио в OpenVINO NPU");return false;}
+    if(m_process.write(request)!=request.size()||m_process.write(reinterpret_cast<const char *>(samples.data()),bytes)!=bytes){error=QStringLiteral("Не удалось передать аудио в %1").arg(m_engineName);return false;}
     QJsonObject response;
     if(!receive(response,6000000,error))return false;
-    if(!response.value("text").isString()){error=QStringLiteral("OpenVINO NPU вернул неверный результат распознавания");return false;}
+    if(!response.value("text").isString()){error=QStringLiteral("%1 вернул неверный результат распознавания").arg(m_engineName);return false;}
     const QString text=response.value("text").toString().trimmed();
     if(!text.isEmpty())lines<<text;
     return true;

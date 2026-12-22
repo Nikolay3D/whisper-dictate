@@ -160,14 +160,17 @@ int runRecognizerWorker()
                 auto e=base("error",generation);e.insert("stage","protocol");e.insert("message","неверное поле useGpu");e.insert("contextUsable",false);send(e);break;
             }
             bool useGpu=false;
-            if(o.value("useGpu").toBool(true)) {
+            const QString backend=o.value("backend").toString(QStringLiteral("auto"));
+            const bool gigaam=backend==QStringLiteral("gigaam-cpu")||
+                backend==QStringLiteral("gigaam-gpu")||backend==QStringLiteral("gigaam-npu");
+            if((backend==QStringLiteral("auto")||backend==QStringLiteral("gpu"))&&o.value("useGpu").toBool(true)) {
                 for(size_t i=0;i<ggml_backend_dev_count();++i) {
                     const auto type=ggml_backend_dev_type(ggml_backend_dev_get(i));
                     if(type==GGML_BACKEND_DEVICE_TYPE_GPU||type==GGML_BACKEND_DEVICE_TYPE_IGPU) {useGpu=true;break;}
                 }
             }
-            const QString backend=o.value("backend").toString(QStringLiteral("auto"));
-            if(backend!=QStringLiteral("auto")&&backend!=QStringLiteral("npu")) {
+            if(backend!=QStringLiteral("auto")&&backend!=QStringLiteral("npu")&&
+               backend!=QStringLiteral("cpu")&&backend!=QStringLiteral("gpu")&&!gigaam) {
                 auto e=base("error",generation);e.insert("stage","protocol");e.insert("message","неизвестный backend");e.insert("contextUsable",false);send(e);break;
             }
             QElapsedTimer timer;timer.start(); auto cp=whisper_context_default_params();cp.use_gpu=useGpu;
@@ -176,6 +179,11 @@ int runRecognizerWorker()
                 npu=std::make_unique<NpuEngine>();
                 const QString env=o.value("npuEnv").toString(defaultNpuEnv());
                 if(!npu->load(env,o.value("npuModelPath").toString(),failure)&&failure.isEmpty())failure=QStringLiteral("Не удалось запустить OpenVINO NPU. Выполните проверку NPU в настройках.");
+            } else if(gigaam) {
+                npu=std::make_unique<NpuEngine>();
+                npu->loadGigaam(modelPath,backend.mid(7),failure);
+            } else if(backend==QStringLiteral("gpu")&&!useGpu) {
+                failure=QStringLiteral("Не найден GPU для Whisper. Выберите другое устройство.");
             } else {
                 ctx=whisper_init_from_file_with_params(modelPath.toUtf8().constData(),cp);
                 if(!ctx)failure=QStringLiteral("не удалось загрузить модель Whisper");
@@ -193,7 +201,7 @@ int runRecognizerWorker()
                 }
             }
             if(!failure.isEmpty()) { npu.reset();if(vad) whisper_vad_free(vad);vad=nullptr;if(ctx)whisper_free(ctx);ctx=nullptr;auto e=base("error",generation);e.insert("stage","load");e.insert("message",failure);e.insert("contextUsable",false);send(e);continue; }
-            loaded=true; QJsonObject ready=base("ready",generation);ready.insert("modelPath",modelPath);ready.insert("vadEnabled",vadEnabled);ready.insert("vadModelPath",vadEnabled?vadPath:QString());ready.insert("backend",npu?"npu":useGpu?"gpu":"cpu");ready.insert("loadMs",timer.elapsed());send(ready); continue;
+            loaded=true; QJsonObject ready=base("ready",generation);ready.insert("modelPath",modelPath);ready.insert("vadEnabled",vadEnabled);ready.insert("vadModelPath",vadEnabled?vadPath:QString());ready.insert("backend",gigaam?backend.mid(7):backend==QStringLiteral("npu")?backend:useGpu?QStringLiteral("gpu"):QStringLiteral("cpu"));ready.insert("loadMs",timer.elapsed());send(ready); continue;
         }
         if(type=="transcribe") {
             const QString id=o.value("requestId").toString(); auto fail=[&](const QString &stage,const QString &message,bool usable){auto e=base("error",generation);e.insert("requestId",id);e.insert("stage",stage);e.insert("message",message);e.insert("contextUsable",usable);send(e);};

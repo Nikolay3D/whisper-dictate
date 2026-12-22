@@ -144,8 +144,10 @@ void RecognizerService::readMessages()
         if(type==QStringLiteral("ready")) {
             if(m_ready){fail(QStringLiteral("Worker повторно прислал ready"),false);return;}
             const QString backend=o.value("backend").toString();
-            const bool validBackend=m_backend==QStringLiteral("npu")?backend==QStringLiteral("npu"):
-                (backend==QStringLiteral("cpu")||backend==QStringLiteral("gpu"));
+            const QString expected=m_backend.startsWith(QStringLiteral("gigaam-"))?m_backend.mid(7):m_backend;
+            const bool validBackend=expected==QStringLiteral("auto")
+                ? (backend==QStringLiteral("cpu")||backend==QStringLiteral("gpu"))
+                : backend==expected;
             if(!o.value("modelPath").isString()||!o.value("vadEnabled").isBool()||!o.value("vadModelPath").isString()||!o.value("backend").isString()||!validBackend||(m_cpuOnly&&backend!=QStringLiteral("cpu"))||!o.value("loadMs").isDouble()||o.value("loadMs").toDouble()<0||std::floor(o.value("loadMs").toDouble())!=o.value("loadMs").toDouble()){
                 fail(QStringLiteral("Неверное сообщение ready"),false);return;
             }
