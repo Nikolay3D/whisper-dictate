@@ -98,6 +98,10 @@ bool speechPcm(whisper_vad_context *vad, const std::vector<float> &input, std::v
     std::sort(intervals.begin(),intervals.end(),[](I a,I b){return a.a<b.a||(a.a==b.a&&a.b<b.b);});
     std::vector<I> merged;
     for(auto x:intervals) { if(!merged.empty()&&x.a<=merged.back().b) merged.back().b=qMax(merged.back().b,x.b); else merged.push_back(x); }
+    // У последней фразы сохраняем до 800 мс исходного звука после границы
+    // Silero: 200 мс добавлены к каждому интервалу выше, ещё 600 мс здесь.
+    constexpr int64_t extraTailSamples=9600;
+    if(!merged.empty())merged.back().b=qMin(n,merged.back().b+extraTailSamples);
     std::fprintf(stderr,"[vad] input=%zu samples (%.2f s), intervals=%zu\n",input.size(),double(input.size())/16000.0,merged.size());
     for(const I &interval:merged)std::fprintf(stderr,"[vad] interval=[%lld,%lld) samples\n",static_cast<long long>(interval.a),static_cast<long long>(interval.b));
     if(merged.empty()){std::fprintf(stderr,"[vad] output=0 samples (0.00 s)\n");return true;}
@@ -216,6 +220,9 @@ int runRecognizerWorker()
             if(vad&& !speechPcm(vad,pcm.samples,prepared,err)){fail("vad",err,false);haveJob=false;continue;}
             if(vad&&prepared.empty()) { QSaveFile f(o.value("outputBase").toString()+QStringLiteral(".txt"));if(!f.open(QIODevice::WriteOnly)||!f.commit()){fail("write","не удалось создать пустой TXT",true);}else{auto r=base("result",generation);r.insert("requestId",id);r.insert("status","empty");r.insert("textPath",f.fileName());r.insert("reason","no_speech");send(r);} haveJob=false;continue; }
             if(!vad) prepared=std::move(pcm.samples);
+            // Декодер должен получить паузу даже у записи, которая кончается речью.
+            constexpr size_t decoderSilenceSamples=6400; // 400 мс при 16 кГц
+            prepared.resize(prepared.size()+decoderSilenceSamples,0.0f);
             QStringList lines; Progress pr{generation,id};
             const bool decoded=npu?npu->decode(prepared,lines,err):decode(ctx,prepared,o.value("prompt").toString(),o.value("threads").toInt(1),&pr,err,lines);
             if(!decoded){fail("decode",err,false);haveJob=false;continue;}

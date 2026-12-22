@@ -68,8 +68,7 @@
 #include "npu-settings-widget.h"
 #include "npu-engine.h"
 
-static const int kPostRollMs = 600;      // хвост после стопа: whisper дорешивает
-                                         // последний слог/слово в тишине перед EOF
+static const int kPostRollMs = 800;      // добираем конец фразы после нажатия
 static const int kFinishTimeoutMs = 6000; // сколько ждём ffmpeg после остановки
 
 // --- пути и ресурсы ------------------------------------------------------
@@ -961,9 +960,12 @@ private:
         // Перезапись аргументов пустым списком (start("ffmpeg", {})) роняла ffmpeg
         // с code=1 сразу после старта — запись не шла, индикатор вис навсегда.
         m_ffmpeg->start();
+        // Без явной задержки PipeWire может отдавать PCM порциями по 2 секунды.
+        // При остановке parec недоставленная порция теряется.
         m_parec->start(QStringLiteral("parec"),
                        {QStringLiteral("--raw"), QStringLiteral("--format=s16le"),
-                        QStringLiteral("--rate=16000"), QStringLiteral("--channels=1")});
+                        QStringLiteral("--rate=16000"), QStringLiteral("--channels=1"),
+                        QStringLiteral("--latency-msec=50"), QStringLiteral("--process-time-msec=20")});
         if (!m_ffmpeg->waitForStarted(1000) || !m_parec->waitForStarted(1000)) {
             logMsg(QStringLiteral("ОШИБКА записи: не удалось запустить parec/ffmpeg"));
             m_ffmpeg->kill();
@@ -978,8 +980,7 @@ private:
 
     void stopRecording()
     {
-        // добираем хвост последних слов, потом плавно останавливаем parec
-        beep(QStringLiteral("beep_stop"));
+        // Добираем хвост последних слов, потом останавливаем parec.
         m_state = State::Transcribing;
         m_operationStage=QStringLiteral("FinalizingAudio");
         setOverlay();
@@ -989,7 +990,7 @@ private:
         // Страховка: если ffmpeg не завершится сам по EOF (или уже стоит),
         // deadline принудительно переведёт нас в распознавание.
         m_stopDeadline->start();
-        QTimer::singleShot(kPostRollMs, this, [this]() {
+        QTimer::singleShot(kPostRollMs, Qt::PreciseTimer, this, [this]() {
             // закрываем источник: parec завершается, ffmpeg дочитает пайп до EOF
             // и корректно допишет WAV (концовка не теряется).
             if (m_parec->state() != QProcess::NotRunning) {
@@ -1058,6 +1059,8 @@ private:
         }
         m_transcribeStarted = true;
         m_stopDeadline->stop();
+        // Сигнал остановки звучит уже после записи и не попадает в конец фразы.
+        beep(QStringLiteral("beep_stop"));
         archiveStart();
         if (m_audioPath.isEmpty()) {
             finishFailure();
