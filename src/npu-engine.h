@@ -2,6 +2,7 @@
 
 #include <QProcess>
 #include <QJsonObject>
+#include <QJsonArray>
 #include <QStringList>
 #include <vector>
 
@@ -26,7 +27,7 @@ public:
     static QString envError(const QString &envDir);
     bool load(const QString &envDir,const QString &model,QString &error);
     bool loadGigaam(const QString &model,const QString &device,QString &error);
-    bool decode(const std::vector<float> &samples,QStringList &lines,QString &error);
+    bool decode(const std::vector<float> &samples,QStringList &lines,QString &error,QJsonArray *segments=nullptr);
 private:
     bool receive(QJsonObject &message,int timeout,QString &error);
     QString m_engineName=QStringLiteral("OpenVINO NPU");

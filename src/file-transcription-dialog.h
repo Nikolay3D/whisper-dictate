@@ -37,7 +37,7 @@ private:
     void requestStart();
     void requestClose();
 
-    QLineEdit *m_source=nullptr,*m_destination=nullptr;
+    QLineEdit *m_source=nullptr,*m_destination=nullptr,*m_timedDestination=nullptr;
     QLabel *m_stage=nullptr,*m_result=nullptr;
     QProgressBar *m_progress=nullptr;
     QPushButton *m_choose=nullptr,*m_start=nullptr,*m_stop=nullptr;

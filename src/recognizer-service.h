@@ -16,7 +16,7 @@ public:
                        const QString &vadModelPath,const QString &backend=QStringLiteral("auto"),
                        const QString &npuModelPath=QString(),const QString &npuEnv=QString());
     void transcribe(const QString &audioPath, const QString &outputBase,
-                    const QString &prompt);
+                    const QString &prompt, double timelineOffset = -1);
     bool beginSession(bool keepWorker);
     void endSession();
     void cancelSession();
@@ -45,6 +45,7 @@ private:
     QTimer *m_timeout = nullptr;
     QTimer *m_shutdownTimer = nullptr;
     QByteArray m_buffer;
+    double m_timelineOffset = -1;
     QString m_modelPath, m_vadModelPath, m_audioPath, m_outputBase, m_prompt;
     QString m_backend=QStringLiteral("auto"),m_npuModelPath,m_npuEnv;
     QString m_modelState = QStringLiteral("Unloaded"), m_error;

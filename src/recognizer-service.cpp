@@ -162,7 +162,7 @@ void RecognizerService::readMessages()
                 m_requestId=QUuid::createUuid().toString(QUuid::WithoutBraces); m_terminal=false;
                 send({{"protocol",1},{"type","transcribe"},{"generation",double(m_generation)},
                       {"requestId",m_requestId},{"audioPath",m_audioPath},{"outputBase",m_outputBase},
-                      {"language","ru"},{"prompt",m_prompt},{"threads",qMax(1,QThread::idealThreadCount())}});
+                      {"language","ru"},{"timelineOffset",m_timelineOffset},{"prompt",m_prompt},{"threads",qMax(1,QThread::idealThreadCount())}});
                 m_jobActive=true;
                 m_jobTimer.start();
                 const double seconds=QFileInfo(m_audioPath).size()/32000.0;
@@ -221,16 +221,16 @@ void RecognizerService::readMessages()
     }
 }
 
-void RecognizerService::transcribe(const QString &audioPath,const QString &outputBase,const QString &prompt)
+void RecognizerService::transcribe(const QString &audioPath,const QString &outputBase,const QString &prompt,double timelineOffset)
 {
     if(m_pending||m_jobActive||m_sessionEnding) { emit completed(false,false,QString(),QStringLiteral("Приложение занято")); return; }
-    m_audioPath=audioPath; m_outputBase=outputBase; m_prompt=prompt; m_pending=true;
+    m_audioPath=audioPath; m_outputBase=outputBase; m_prompt=prompt; m_timelineOffset=timelineOffset; m_pending=true;
     if(m_ready) { readMessages();
         if(!m_ready)return;
         m_requestId=QUuid::createUuid().toString(QUuid::WithoutBraces);m_terminal=false;
         send({{"protocol",1},{"type","transcribe"},{"generation",double(m_generation)},
               {"requestId",m_requestId},{"audioPath",m_audioPath},{"outputBase",m_outputBase},
-              {"language","ru"},{"prompt",m_prompt},{"threads",qMax(1,QThread::idealThreadCount())}});
+              {"language","ru"},{"timelineOffset",m_timelineOffset},{"prompt",m_prompt},{"threads",qMax(1,QThread::idealThreadCount())}});
         m_pending=false;m_jobActive=true;m_jobTimer.start();m_timeout->start(qMax(120000,int(QFileInfo(audioPath).size()/32000.0*10000.0))); return;
     }
     if(!m_process) startWorker();

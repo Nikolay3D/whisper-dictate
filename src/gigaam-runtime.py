@@ -2,6 +2,7 @@
 import ctypes
 import json
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -75,19 +76,50 @@ def load_model(model_dir, device):
         gigaam.create_onnx_session = create_session
 
 
+def phrases(result, offset):
+    """Собирает фразы из токенов, сохраняя исходную пунктуацию."""
+    tokens = result.tokens
+    starts = result.timestamps
+    ends = result.end_timestamps
+    if not tokens or starts is None or ends is None:
+        if result.text.strip():
+            raise ValueError("GigaAM не вернула временные метки")
+        return
+
+    parts = []
+    first = last = 0.0
+    for token, start, end in zip(tokens, starts, ends, strict=True):
+        if parts and token[:1].isspace() and (
+            re.search(r'[.!?…][»”"\')\]]*$', parts[-1]) or start - last >= 0.5
+        ):
+            yield {"start": offset + first, "end": offset + last, "text": "".join(parts).strip()}
+            parts.clear()
+        if not parts:
+            first = start
+        parts.append(token)
+        last = end
+    if parts:
+        yield {"start": offset + first, "end": offset + last, "text": "".join(parts).strip()}
+
+
 def serve(model_dir, device):
     import numpy as np
 
     # Ограничиваем длину сегмента и расход памяти на длинных записях.
     chunk_samples = CHUNK_SECONDS * SAMPLE_RATE
     model = load_model(model_dir, device)
+    timed_model = model.with_timestamps()
     reply(ok=True)
     stream = sys.stdin.buffer
     for header in stream:
-        size = json.loads(header)["sampleBytes"]
+        request = json.loads(header)
+        size = request["sampleBytes"]
+        timed = request.get("timestamps", False)
         if size < 0 or size % 4:
             raise ValueError("Неверный размер PCM")
         segments = []
+        timestamps = []
+        offset = 0
         while size:
             count = min(size, chunk_samples * 4)
             pcm = stream.read(count)
@@ -95,11 +127,17 @@ def serve(model_dir, device):
                 raise EOFError("Неполное аудио")
             samples = np.frombuffer(pcm, dtype="<f4")
             if np.any(samples):
-                text = model.recognize(samples, sample_rate=SAMPLE_RATE).strip()
+                if timed:
+                    result = timed_model.recognize(samples, sample_rate=SAMPLE_RATE)
+                    text = result.text.strip()
+                    timestamps.extend(phrases(result, offset / SAMPLE_RATE))
+                else:
+                    text = model.recognize(samples, sample_rate=SAMPLE_RATE).strip()
                 if text:
                     segments.append(text)
             size -= count
-        reply(ok=True, text=" ".join(segments))
+            offset += len(samples)
+        reply(ok=True, text=" ".join(segments), segments=timestamps)
 
 
 if __name__ == "__main__":

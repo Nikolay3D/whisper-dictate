@@ -77,7 +77,63 @@ void progressCallback(struct whisper_context *, struct whisper_state *, int perc
 void send(const QJsonObject &o) { const QByteArray b=QJsonDocument(o).toJson(QJsonDocument::Compact)+ '\n'; std::fwrite(b.constData(),1,size_t(b.size()),stdout); std::fflush(stdout); }
 QJsonObject base(const QString &type, uint64_t generation) { return {{"protocol",1},{"type",type},{"generation",double(generation)}}; }
 
-bool speechPcm(whisper_vad_context *vad, const std::vector<float> &input, std::vector<float> &out, QString &error)
+struct AudioSpan {
+    int64_t compactStart;
+    int64_t sourceStart;
+    int64_t length;
+};
+
+QString formatTime(double seconds)
+{
+    const qint64 ms=qRound64(seconds*1000);
+    return QStringLiteral("%1:%2:%3.%4")
+        .arg(ms/3600000,2,10,QLatin1Char('0'))
+        .arg(ms/60000%60,2,10,QLatin1Char('0'))
+        .arg(ms/1000%60,2,10,QLatin1Char('0'))
+        .arg(ms%1000,3,10,QLatin1Char('0'));
+}
+
+double sourceTime(const std::vector<AudioSpan> &spans,double seconds,bool end)
+{
+    // Начало на стыке относится к следующему интервалу, конец к предыдущему.
+    const auto sample=qRound64(qMax(0.0,seconds)*16000);
+    const auto span=std::lower_bound(spans.begin(),spans.end(),sample,[end](const AudioSpan &item,qint64 pos){
+        const auto limit=item.compactStart+item.length;
+        return end?limit<pos:limit<=pos;
+    });
+    if(span==spans.end())return (spans.back().sourceStart+spans.back().length)/16000.0;
+    return (span->sourceStart+qMax<int64_t>(0,sample-span->compactStart))/16000.0;
+}
+
+bool writeTimedText(const QString &path,const QJsonArray &segments,const std::vector<AudioSpan> &spans,
+                    double offset,QString &error)
+{
+    if(segments.isEmpty()||spans.empty()){error=QStringLiteral("Распознаватель не вернул временные метки");return false;}
+    QSaveFile file(path);
+    if(!file.open(QIODevice::WriteOnly)){error=file.errorString();return false;}
+    bool any=false;
+    for(const auto &value:segments) {
+        const auto segment=value.toObject();
+        const double start=segment.value("start").toDouble(-1);
+        const double end=segment.value("end").toDouble(-1);
+        if(!std::isfinite(start)||!std::isfinite(end)||start<0||end<start){
+            error=QStringLiteral("Некорректная временная метка распознавателя");return false;
+        }
+        const QString phrase=segment.value("text").toString().simplified();
+        if(phrase.isEmpty())continue;
+        const double from=sourceTime(spans,start,false);
+        const double to=qMax(from,sourceTime(spans,end,true));
+        const QByteArray line=QStringLiteral("[%1–%2] %3\n")
+            .arg(formatTime(offset+from),formatTime(offset+to),phrase).toUtf8();
+        if(file.write(line)!=line.size()){error=file.errorString();return false;}
+        any=true;
+    }
+    if(!any){error=QStringLiteral("Разметка распознавания пуста");return false;}
+    if(!file.commit()){error=file.errorString();return false;}
+    return true;
+}
+
+bool speechPcm(whisper_vad_context *vad, const std::vector<float> &input, std::vector<float> &out, QString &error, std::vector<AudioSpan> *spans)
 {
     auto vp = whisper_vad_default_params();
     vp.threshold=0.5f; vp.min_speech_duration_ms=100; vp.min_silence_duration_ms=700; vp.speech_pad_ms=0; vp.samples_overlap=0;
@@ -105,20 +161,25 @@ bool speechPcm(whisper_vad_context *vad, const std::vector<float> &input, std::v
     std::fprintf(stderr,"[vad] input=%zu samples (%.2f s), intervals=%zu\n",input.size(),double(input.size())/16000.0,merged.size());
     for(const I &interval:merged)std::fprintf(stderr,"[vad] interval=[%lld,%lld) samples\n",static_cast<long long>(interval.a),static_cast<long long>(interval.b));
     if(merged.empty()){std::fprintf(stderr,"[vad] output=0 samples (0.00 s)\n");return true;}
+    auto append=[&](int64_t start,int64_t end){
+        if(end<=start)return;
+        if(spans)spans->push_back({int64_t(out.size()),start,end-start});
+        out.insert(out.end(),input.begin()+start,input.begin()+end);
+    };
     for(size_t i=0;i<merged.size();++i) {
-        out.insert(out.end(),input.begin()+merged[i].a,input.begin()+merged[i].b);
+        append(merged[i].a,merged[i].b);
         if(i+1<merged.size()) {
             const int64_t g=merged[i+1].a-merged[i].b, k=qMin<int64_t>(g,3200);
             const int64_t left=(k+1)/2, right=k/2;
-            out.insert(out.end(),input.begin()+merged[i].b,input.begin()+merged[i].b+left);
-            if(right>0) out.insert(out.end(),input.begin()+merged[i+1].a-right,input.begin()+merged[i+1].a);
+            append(merged[i].b,merged[i].b+left);
+            append(merged[i+1].a-right,merged[i+1].a);
         }
     }
     std::fprintf(stderr,"[vad] output=%zu samples (%.2f s)\n",out.size(),double(out.size())/16000.0);
     return true;
 }
 
-bool decode(whisper_context *ctx, std::vector<float> &samples, const QString &prompt, int threads, Progress *progress, QString &error, QStringList &lines)
+bool decode(whisper_context *ctx, std::vector<float> &samples, const QString &prompt, int threads, Progress *progress, QString &error, QStringList &lines, QJsonArray *segments=nullptr)
 {
     auto p=whisper_full_default_params(WHISPER_SAMPLING_GREEDY);
     p.strategy=WHISPER_SAMPLING_BEAM_SEARCH; p.greedy.best_of=5; p.beam_search.beam_size=5;
@@ -131,7 +192,13 @@ bool decode(whisper_context *ctx, std::vector<float> &samples, const QString &pr
     const int rc=whisper_full(ctx,p,samples.data(),int(samples.size()));
     if(rc!=0) { error=QStringLiteral("whisper_full завершился с кодом %1").arg(rc); return false; }
     const int n=whisper_full_n_segments(ctx);
-    for(int i=0;i<n;++i) { const char *s=whisper_full_get_segment_text(ctx,i); if(s) { QString t=QString::fromUtf8(s).trimmed(); if(!t.isEmpty()) lines << t; } }
+    for(int i=0;i<n;++i) {
+        const QString text=QString::fromUtf8(whisper_full_get_segment_text(ctx,i)).trimmed();
+        if(text.isEmpty())continue;
+        lines << text;
+        if(segments)segments->append(QJsonObject{{"start",whisper_full_get_segment_t0(ctx,i)/100.0},
+                                                 {"end",whisper_full_get_segment_t1(ctx,i)/100.0},{"text",text}});
+    }
     return true;
 }
 }
@@ -216,17 +283,29 @@ int runRecognizerWorker()
             }
             if(!loaded||uint64_t(o.value("generation").toDouble())!=generation||haveJob) { fail("protocol","worker не готов или занят",false);continue; }
             haveJob=true; Pcm pcm=readWav(o.value("audioPath").toString()); if(!pcm.error.isEmpty()){fail("audio",pcm.error,true);haveJob=false;continue;}
+            const double offset=o.value("timelineOffset").toDouble(-1);
+            const bool timed=std::isfinite(offset)&&offset>=0;
+            std::vector<AudioSpan> spans;
             std::vector<float> prepared; QString err;
-            if(vad&& !speechPcm(vad,pcm.samples,prepared,err)){fail("vad",err,false);haveJob=false;continue;}
+            if(vad&& !speechPcm(vad,pcm.samples,prepared,err,timed?&spans:nullptr)){fail("vad",err,false);haveJob=false;continue;}
             if(vad&&prepared.empty()) { QSaveFile f(o.value("outputBase").toString()+QStringLiteral(".txt"));if(!f.open(QIODevice::WriteOnly)||!f.commit()){fail("write","не удалось создать пустой TXT",true);}else{auto r=base("result",generation);r.insert("requestId",id);r.insert("status","empty");r.insert("textPath",f.fileName());r.insert("reason","no_speech");send(r);} haveJob=false;continue; }
-            if(!vad) prepared=std::move(pcm.samples);
+            if(!vad) {
+                if(timed)spans.push_back({0,0,int64_t(pcm.samples.size())});
+                prepared=std::move(pcm.samples);
+            }
             // Декодер должен получить паузу даже у записи, которая кончается речью.
             constexpr size_t decoderSilenceSamples=6400; // 400 мс при 16 кГц
             prepared.resize(prepared.size()+decoderSilenceSamples,0.0f);
             QStringList lines; Progress pr{generation,id};
-            const bool decoded=npu?npu->decode(prepared,lines,err):decode(ctx,prepared,o.value("prompt").toString(),o.value("threads").toInt(1),&pr,err,lines);
+            QJsonArray segments;
+            QJsonArray *timings=timed?&segments:nullptr;
+            const bool decoded=npu?npu->decode(prepared,lines,err,timings)
+                :decode(ctx,prepared,prompt.toString(),threads.toInt(1),&pr,err,lines,timings);
             if(!decoded){fail("decode",err,false);haveJob=false;continue;}
-            const QString path=o.value("outputBase").toString()+QStringLiteral(".txt"); QSaveFile f(path);
+            if(timed&&!lines.isEmpty()&&!writeTimedText(basePath.toString()+QStringLiteral(".timed.txt"),segments,spans,offset,err)){
+                fail("write",err,true);haveJob=false;continue;
+            }
+            const QString path=basePath.toString()+QStringLiteral(".txt"); QSaveFile f(path);
             if(!f.open(QIODevice::WriteOnly)){fail("write",f.errorString(),true);haveJob=false;continue;}
             QByteArray bytes=lines.join(QLatin1Char('\n')).toUtf8(); if(!bytes.isEmpty())bytes.append('\n');
             if(f.write(bytes)!=bytes.size()||!f.commit()){fail("write",f.errorString(),true);haveJob=false;continue;}

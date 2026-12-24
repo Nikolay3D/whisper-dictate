@@ -1,6 +1,7 @@
 #include "file-transcription.h"
 #include "audio-file-preparation.h"
 #include "recognizer-service.h"
+#include "transcription-paths.h"
 
 #include <QDir>
 #include <QFile>
@@ -25,7 +26,7 @@ FileTranscription::FileTranscription(RecognizerService *recognizer,QObject *pare
         m_chunk=i;m_currentSeconds=seconds;
         emit stageChanged(QStringLiteral("WaitingModel"));
         if(!m_recognizer->sessionActive()&&!m_recognizer->beginSession(m_keep)){finish(false,false,false,QStringLiteral("Приложение занято"));return;}
-        m_recognizer->transcribe(wav,QDir(m_run->path()).filePath(QStringLiteral("worker-%1").arg(i)),m_prompt);
+        m_recognizer->transcribe(wav,QDir(m_run->path()).filePath(QStringLiteral("worker-%1").arg(i)),m_prompt,m_chunks.at(i).first);
         if(m_recognizer->ready())emit stageChanged(QStringLiteral("Распознавание речи"));
     });
     connect(m_preparation,&AudioFilePreparation::failed,this,[this](const QString &m){finish(false,false,false,m);});
@@ -49,21 +50,46 @@ FileTranscription::FileTranscription(RecognizerService *recognizer,QObject *pare
     });
 }
 
+namespace {
+bool safeDestination(const QString &source,const QString &destination,bool allowExisting)
+{
+    const QFileInfo target(destination);
+    if(!target.isAbsolute()||target.isSymLink()||
+       (target.exists()&&(!target.isFile()||!allowExisting)))return false;
+    if(QDir::cleanPath(source)==QDir::cleanPath(destination))return false;
+    struct stat input{},output{};
+    return ::stat(QFile::encodeName(source).constData(),&input)!=0
+        || ::stat(QFile::encodeName(destination).constData(),&output)!=0
+        || input.st_dev!=output.st_dev || input.st_ino!=output.st_ino;
+}
+
+bool copyText(QFileDevice &input,QFileDevice &output)
+{
+    while(!input.atEnd()){
+        const QByteArray block=input.read(64*1024);
+        if(block.isEmpty()||output.write(block)!=block.size())return false;
+    }
+    return input.error()==QFileDevice::NoError;
+}
+
+bool stageText(const QString &source,QSaveFile &target)
+{
+    QFile input(source);
+    target.setDirectWriteFallback(false);
+    return input.open(QIODevice::ReadOnly)&&target.open(QIODevice::WriteOnly)&&copyText(input,target);
+}
+}
+
 bool FileTranscription::validatePaths(QString &message) const
 {
     const QFileInfo src(m_source),dst(m_destination);
-    if(!src.isFile()||src.isSymLink()||!src.isReadable()||src.size()<=0||!dst.isAbsolute()||m_destination.trimmed().isEmpty())goto invalid;
-    if(QDir::cleanPath(src.absoluteFilePath())==QDir::cleanPath(dst.absoluteFilePath()))goto invalid;
-    if(dst.exists()&&(dst.isDir()||dst.isSymLink()))goto invalid;
-    if(!QDir().mkpath(dst.absolutePath())||!QFileInfo(dst.absolutePath()).isWritable())goto invalid;
-    if(dst.exists()&&src.canonicalFilePath()==dst.canonicalFilePath())goto invalid;
-    {
-        struct stat a{},b{};
-        if(::stat(src.absoluteFilePath().toLocal8Bit().constData(),&a)==0&&::stat(dst.absoluteFilePath().toLocal8Bit().constData(),&b)==0&&a.st_dev==b.st_dev&&a.st_ino==b.st_ino)goto invalid;
-    }
-    return true;
-invalid:
-    message=QStringLiteral("Проверьте исходный файл и путь сохранения");return false;
+    const QString timed=timedTextPath(m_destination);
+    if(src.isFile()&&!src.isSymLink()&&src.isReadable()&&src.size()>0&&
+       dst.isAbsolute()&&safeDestination(src.absoluteFilePath(),m_destination,m_overwriteConfirmed)&&
+       safeDestination(src.absoluteFilePath(),timed,m_overwriteConfirmed)&&
+       QDir().mkpath(dst.absolutePath())&&QFileInfo(dst.absolutePath()).isWritable())return true;
+    message=QStringLiteral("Проверьте исходный файл и пути сохранения");
+    return false;
 }
 
 bool FileTranscription::start(const QString &source,const QString &destination,bool keepWorker,const QString &prompt,bool overwriteConfirmed)
@@ -102,38 +128,39 @@ void FileTranscription::onChunkResult(bool ok,bool empty,const QString &textPath
     if(!m_active||m_cancelled)return;
     if(!ok){finish(false,false,false,message.isEmpty()?QStringLiteral("Ошибка распознавания, см. журнал"):message);return;}
     if(!empty){
-        if(!appendChunk(textPath)||!publish()){finish(false,false,false,QStringLiteral("Не удалось сохранить текст"));return;}
+        if(!appendChunk(textPath,false)||!appendChunk(timedTextPath(textPath),true)||!publish()){finish(false,false,false,QStringLiteral("Не удалось сохранить текст"));return;}
         m_anyText=true;m_committedEndPercent=qBound(0,int(100.0*m_chunks.at(m_chunk).second/qMax(1.0,m_duration)),100);
         emit stageChanged(QStringLiteral("Сохранение текста"));
     }
     m_doneSeconds=m_chunks.at(m_chunk).second;
     m_lastPercent=qMax(m_lastPercent,qBound(0,int(100.0*m_doneSeconds/qMax(1.0,m_duration)),99));
-    QFile::remove(textPath);QFile::remove(QDir(m_run->path()).filePath(QStringLiteral("chunk.wav")));
+    QFile::remove(textPath);QFile::remove(timedTextPath(textPath));QFile::remove(QDir(m_run->path()).filePath(QStringLiteral("chunk.wav")));
     startChunk(m_chunk+1);
 }
 
-bool FileTranscription::appendChunk(const QString &textPath)
+bool FileTranscription::appendChunk(const QString &textPath,bool timed)
 {
-    QFile in(textPath);if(!in.open(QIODevice::ReadOnly))return false;
-    QFile out(QDir(m_run->path()).filePath(QStringLiteral("result.txt")));
-    const bool first=!m_anyText;
-    if(!out.open(QIODevice::WriteOnly|QIODevice::Append))return false;
-    if(!first){if(out.write("\n\n",2)!=2)return false;}
-    while(!in.atEnd()){const QByteArray block=in.read(64*1024);if(block.isEmpty()&&!in.atEnd())return false;if(out.write(block)!=block.size())return false;}
-    return out.flush();
+    QFile input(textPath);
+    const QDir run(m_run->path());
+    QFile output(run.filePath(timed?QStringLiteral("result.timed.txt"):QStringLiteral("result.txt")));
+    if(!input.open(QIODevice::ReadOnly)||!output.open(QIODevice::WriteOnly|QIODevice::Append))return false;
+    if(!timed&&m_anyText&&output.write("\n\n",2)!=2)return false;
+    return copyText(input,output)&&output.flush();
 }
 
 bool FileTranscription::publish()
 {
-    // Recheck the destination immediately before every atomic publication.
-    QFileInfo dst(m_destination),src(m_source);
-    if(dst.isSymLink()||dst.isDir()||(dst.exists()&&!m_overwriteConfirmed))return false;
-    struct stat a{},b{};
-    if(::stat(src.absoluteFilePath().toLocal8Bit().constData(),&a)==0&&::stat(dst.absoluteFilePath().toLocal8Bit().constData(),&b)==0&&a.st_dev==b.st_dev&&a.st_ino==b.st_ino)return false;
-    QFile in(QDir(m_run->path()).filePath(QStringLiteral("result.txt")));if(!in.open(QIODevice::ReadOnly))return false;
-    QSaveFile out(m_destination);out.setDirectWriteFallback(false);if(!out.open(QIODevice::WriteOnly))return false;
-    while(!in.atEnd()){const QByteArray block=in.read(64*1024);if(block.isEmpty()&&!in.atEnd()){out.cancelWriting();return false;}if(out.write(block)!=block.size()){out.cancelWriting();return false;}}
-    return out.commit();
+    const QString timed=timedTextPath(m_destination);
+    const bool allowExisting=m_overwriteConfirmed||m_anyText;
+    const QString source=QFileInfo(m_source).absoluteFilePath();
+    if(!safeDestination(source,m_destination,allowExisting)||!safeDestination(source,timed,allowExisting))return false;
+
+    const QDir run(m_run->path());
+    QSaveFile plainOut(m_destination),timedOut(timed);
+    // Подготавливаем оба файла до замены, чтобы ошибка записи не оставила один новый TXT.
+    if(!stageText(run.filePath(QStringLiteral("result.txt")),plainOut)||
+       !stageText(run.filePath(QStringLiteral("result.timed.txt")),timedOut))return false;
+    return timedOut.commit()&&plainOut.commit();
 }
 
 void FileTranscription::cancel()

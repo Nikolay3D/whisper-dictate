@@ -1,4 +1,5 @@
 #include "file-transcription-dialog.h"
+#include "transcription-paths.h"
 
 #include <QCloseEvent>
 #include <QFileDialog>
@@ -14,14 +15,19 @@
 
 FileTranscriptionDialog::FileTranscriptionDialog(QWidget *parent):QDialog(parent)
 {
-    setWindowTitle(QStringLiteral("Распознать аудио"));resize(560,240);
+    setWindowTitle(QStringLiteral("Распознать аудио"));resize(620,270);
     auto *layout=new QVBoxLayout(this);auto *form=new QFormLayout;
     m_source=new QLineEdit(this);m_source->setObjectName(QStringLiteral("audioPath"));
     m_destination=new QLineEdit(this);m_destination->setReadOnly(true);m_destination->setObjectName(QStringLiteral("textPath"));
+    m_timedDestination=new QLineEdit(this);
+    m_timedDestination->setReadOnly(true);
+    m_timedDestination->setObjectName(QStringLiteral("timedTextPath"));
     auto *row=new QHBoxLayout;m_choose=new QPushButton(QStringLiteral("Выбрать файл…"),this);row->addWidget(m_source,1);row->addWidget(m_choose);
-    form->addRow(QStringLiteral("Аудиофайл:"),row);form->addRow(QStringLiteral("TXT рядом:"),m_destination);layout->addLayout(form);
+    form->addRow(QStringLiteral("Аудиофайл:"),row);form->addRow(QStringLiteral("Обычный TXT:"),m_destination);
+    form->addRow(QStringLiteral("TXT с таймкодами:"),m_timedDestination);
+    layout->addLayout(form);
     m_stage=new QLabel(QStringLiteral("Выберите аудиофайл"),this);m_progress=new QProgressBar(this);m_progress->setRange(0,100);m_progress->setValue(0);m_progress->setVisible(false);
-    m_result=new QLabel(this);m_result->setWordWrap(true);layout->addWidget(m_stage);layout->addWidget(m_progress);layout->addWidget(m_result);
+    m_result=new QLabel(this);m_result->setTextFormat(Qt::PlainText);m_result->setTextInteractionFlags(Qt::TextSelectableByMouse);m_result->setWordWrap(true);layout->addWidget(m_stage);layout->addWidget(m_progress);layout->addWidget(m_result);
     auto *buttons=new QHBoxLayout;m_start=new QPushButton(QStringLiteral("Распознать"),this);m_stop=new QPushButton(QStringLiteral("Остановить"),this);auto *close=new QPushButton(QStringLiteral("Закрыть"),this);
     m_start->setObjectName(QStringLiteral("startTranscription"));m_stop->setObjectName(QStringLiteral("stopTranscription"));close->setObjectName(QStringLiteral("closeDialog"));buttons->addStretch();buttons->addWidget(m_start);buttons->addWidget(m_stop);buttons->addWidget(close);layout->addLayout(buttons);
     m_start->setEnabled(false);m_stop->setVisible(false);
@@ -49,6 +55,7 @@ void FileTranscriptionDialog::updateDestination()
 {
     const QFileInfo src(m_source->text().trimmed());
     const QString dst=src.fileName().isEmpty()?QString():src.dir().absoluteFilePath(src.completeBaseName()+QStringLiteral(".txt"));
+    m_timedDestination->setText(timedTextPath(dst));
     m_destination->setText(dst);m_start->setEnabled(!m_busy&&src.isAbsolute()&&!dst.isEmpty());
     emit selectionChanged(m_source->text().trimmed(),dst);
 }
@@ -59,8 +66,12 @@ void FileTranscriptionDialog::requestStart()
     if(!m_reserve||!m_reserve()){m_result->setText(QStringLiteral("Приложение занято"));return;}
     const QString src=m_source->text().trimmed(),dst=m_destination->text();
     bool confirmed=false;
-    if(QFileInfo::exists(dst)){
-        QMessageBox box(QMessageBox::Question,QStringLiteral("Заменить существующий текстовый файл?"),dst,QMessageBox::NoButton,this);
+    QStringList existing;
+    for(const auto &path:{dst,timedTextPath(dst)})
+        if(QFileInfo::exists(path))existing<<path;
+    if(!existing.isEmpty()){
+        QMessageBox box(QMessageBox::Question,QStringLiteral("Заменить существующие файлы?"),existing.join(QLatin1Char('\n')),QMessageBox::NoButton,this);
+        box.setTextFormat(Qt::PlainText);
         auto *replace=box.addButton(QStringLiteral("Заменить"),QMessageBox::AcceptRole);auto *cancel=box.addButton(QStringLiteral("Отмена"),QMessageBox::RejectRole);box.setDefaultButton(cancel);box.exec();
         if(box.clickedButton()!=replace){if(m_release)m_release();return;}confirmed=true;
     }
@@ -80,10 +91,11 @@ void FileTranscriptionDialog::setProgress(int percent,const QString &detail)
 void FileTranscriptionDialog::setResult(bool ok,bool empty,bool cancelled,const QString &message,const QString &path,int committedPercent)
 {
     setBusy(false);
-    if(ok&&empty){m_stage->setText(QStringLiteral("Ничего не распознано"));m_result->setText(QStringLiteral("Исходный TXT оставлен без изменений."));}
-    else if(ok){m_stage->setText(QStringLiteral("Текст сохранён"));m_result->setText(path);}
-    else if(cancelled){m_stage->setText(QStringLiteral("Распознавание отменено"));m_result->setText(committedPercent>0?QStringLiteral("Сохранена часть: %1%\n%2").arg(committedPercent).arg(path):QString());}
-    else {m_stage->setText(message);m_result->setText(committedPercent>0?QStringLiteral("Сохранена часть: %1%\n%2").arg(committedPercent).arg(path):QString());}
+    const QString paths=path+QLatin1Char('\n')+timedTextPath(path);
+    if(ok&&empty){m_stage->setText(QStringLiteral("Ничего не распознано"));m_result->setText(QStringLiteral("Файлы результата не записаны."));}
+    else if(ok){m_stage->setText(QStringLiteral("Сохранены два TXT"));m_result->setText(paths);}
+    else if(cancelled){m_stage->setText(QStringLiteral("Распознавание отменено"));m_result->setText(committedPercent>0?QStringLiteral("Сохранена часть: %1%\n%2").arg(committedPercent).arg(paths):QString());}
+    else {m_stage->setText(message);m_result->setText(committedPercent>0?QStringLiteral("Сохранена часть: %1%\n%2").arg(committedPercent).arg(paths):QString());}
 }
 void FileTranscriptionDialog::requestClose(){if(m_busy){m_closePending=true;if(m_cancelCallback)m_cancelCallback();m_stage->setText(QStringLiteral("Останавливаю…"));m_stop->setEnabled(false);}else QDialog::accept();}
 void FileTranscriptionDialog::closeEvent(QCloseEvent *event){if(m_busy){event->ignore();requestClose();}else QDialog::closeEvent(event);}

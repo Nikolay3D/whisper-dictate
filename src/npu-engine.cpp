@@ -183,15 +183,22 @@ bool NpuEngine::loadGigaam(const QString &model,const QString &device,QString &e
     return receive(response,110000,error);
 }
 
-bool NpuEngine::decode(const std::vector<float> &samples,QStringList &lines,QString &error)
+bool NpuEngine::decode(const std::vector<float> &samples,QStringList &lines,QString &error,QJsonArray *segments)
 {
     const qint64 bytes=qint64(samples.size()*sizeof(float));
-    const auto request=QJsonDocument(QJsonObject{{"sampleBytes",bytes}}).toJson(QJsonDocument::Compact)+'\n';
+    const auto request=QJsonDocument(QJsonObject{{"sampleBytes",bytes},{"timestamps",segments!=nullptr}}).toJson(QJsonDocument::Compact)+'\n';
     // PCM идёт по pipe: при отмене на диске не остаётся дополнительной копии аудио.
     if(m_process.write(request)!=request.size()||m_process.write(reinterpret_cast<const char *>(samples.data()),bytes)!=bytes){error=QStringLiteral("Не удалось передать аудио в %1").arg(m_engineName);return false;}
     QJsonObject response;
     if(!receive(response,6000000,error))return false;
     if(!response.value("text").isString()){error=QStringLiteral("%1 вернул неверный результат распознавания").arg(m_engineName);return false;}
+    if(segments) {
+        if(!response.value("segments").isArray()){
+            error=QStringLiteral("%1 не вернул временные метки").arg(m_engineName);
+            return false;
+        }
+        *segments=response.value("segments").toArray();
+    }
     const QString text=response.value("text").toString().trimmed();
     if(!text.isEmpty())lines<<text;
     return true;

@@ -1,5 +1,6 @@
 #include "../file-transcription.h"
 #include "../recognizer-service.h"
+#include "../transcription-paths.h"
 
 #include <QCoreApplication>
 #include <QEventLoop>
@@ -26,7 +27,9 @@ int main(int argc,char **argv)
         QByteArray buffer;auto *notifier=new QSocketNotifier(STDIN_FILENO,QSocketNotifier::Read,&app);
         QObject::connect(notifier,&QSocketNotifier::activated,&app,[&](){char data[4096];const ssize_t n=::read(STDIN_FILENO,data,sizeof(data));if(n<=0){app.quit();return;}buffer.append(data,int(n));while(true){const int at=buffer.indexOf('\n');if(at<0)break;const auto o=QJsonDocument::fromJson(buffer.left(at)).object();buffer.remove(0,at+1);const int gen=o.value("generation").toInt();const QString type=o.value("type").toString();
             if(type=="load")printf("{\"protocol\":1,\"type\":\"ready\",\"generation\":%d,\"modelPath\":\"%s\",\"vadEnabled\":false,\"vadModelPath\":\"\",\"backend\":\"cpu\",\"loadMs\":0}\n",gen,o.value("modelPath").toString().toUtf8().constData());
-            else if(type=="transcribe"){if(o.value("prompt").toString()=="hold")continue;QFile out(o.value("outputBase").toString()+".txt");if(!out.open(QIODevice::WriteOnly)){app.exit(8);return;}out.write("Тестовый текст");out.close();printf("{\"protocol\":1,\"type\":\"result\",\"generation\":%d,\"requestId\":\"%s\",\"status\":\"ok\",\"reason\":\"\",\"textPath\":\"%s\"}\n",gen,o.value("requestId").toString().toUtf8().constData(),out.fileName().toUtf8().constData());}
+            else if(type=="transcribe"){if(o.value("prompt").toString()=="hold")continue;QFile out(o.value("outputBase").toString()+".txt");if(!out.open(QIODevice::WriteOnly)){app.exit(8);return;}out.write("Тестовый текст");out.close();QFile timed(timedTextPath(out.fileName()));
+                if(!timed.open(QIODevice::WriteOnly)||timed.write("[00:00:00.000–00:00:01.000] Тестовый текст\n")<0){app.exit(8);return;}
+                timed.close();printf("{\"protocol\":1,\"type\":\"result\",\"generation\":%d,\"requestId\":\"%s\",\"status\":\"ok\",\"reason\":\"\",\"textPath\":\"%s\"}\n",gen,o.value("requestId").toString().toUtf8().constData(),out.fileName().toUtf8().constData());}
             else if(type=="shutdown"){fflush(stdout);app.quit();return;}fflush(stdout);}});
         return app.exec();
     }
@@ -38,6 +41,8 @@ int main(int argc,char **argv)
     QObject::connect(&job,&FileTranscription::finished,&loop,[&](bool success,bool empty,bool cancelled,const QString &,const QString &path,int){QFile result(path);ok=success&&!empty&&!cancelled&&path==destination&&result.open(QIODevice::ReadOnly)&&QString::fromUtf8(result.readAll())==QStringLiteral("Тестовый текст");loop.quit();});
     if(!job.start(source,destination,false,QString()))return 4;
     QTimer::singleShot(20000,&loop,&QEventLoop::quit);loop.exec();if(!ok)return 5;
+    QFile timed(timedTextPath(destination));
+    if(!timed.open(QIODevice::ReadOnly)||timed.readAll()!="[00:00:00.000–00:00:01.000] Тестовый текст\n")return 11;
     const QString sentinel=temp.filePath(QStringLiteral("cancel.txt"));QFile previous(sentinel);if(!previous.open(QIODevice::WriteOnly))return 6;previous.write("previous");previous.close();
     bool cancelled=false;QEventLoop cancelLoop;
     QObject::connect(&job,&FileTranscription::stageChanged,&job,[&](const QString &stage){if(stage==QStringLiteral("WaitingModel"))QTimer::singleShot(100,&job,&FileTranscription::cancel);});

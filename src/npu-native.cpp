@@ -5,6 +5,7 @@
 #include <QFileInfo>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QJsonArray>
 #include <QRegularExpression>
 #include <openvino/openvino.hpp>
 #include <openvino/genai/whisper_pipeline.hpp>
@@ -18,9 +19,9 @@
 #include <unistd.h>
 
 static FILE *protocol=nullptr;
-static void reply(bool ok,const QString &message=QString(),const QString &text=QString())
+static void reply(bool ok,const QString &message=QString(),const QString &text=QString(),const QJsonArray &segments={})
 {
-    const auto bytes=QJsonDocument(QJsonObject{{"ok",ok},{"message",message},{"text",text}}).toJson(QJsonDocument::Compact)+'\n';
+    const auto bytes=QJsonDocument(QJsonObject{{"ok",ok},{"message",message},{"text",text},{"segments",segments}}).toJson(QJsonDocument::Compact)+'\n';
     std::fwrite(bytes.constData(),1,size_t(bytes.size()),protocol);std::fflush(protocol);
 }
 
@@ -88,9 +89,18 @@ int main(int argc,char **argv)
             if(!size.isDouble()||bytes<0||bytes>256*1024*1024||bytes%qint64(sizeof(float))||size.toDouble()!=double(bytes))throw std::runtime_error("Неверный размер PCM в запросе NPU");
             std::vector<float> pcm(size_t(bytes)/sizeof(float));
             if(!std::cin.read(reinterpret_cast<char *>(pcm.data()),bytes))throw std::runtime_error("Передача аудио на NPU прервалась");
+            config.return_timestamps=object.value("timestamps").toBool();
             const auto result=pipeline.generate(pcm,config);
+            QJsonArray segments;
+            if(result.chunks) {
+                for(const auto &chunk:*result.chunks) {
+                    const double end=chunk.end_ts<0?pcm.size()/16000.0:chunk.end_ts;
+                    segments.append(QJsonObject{{"start",double(chunk.start_ts)},
+                                                {"end",end},{"text",QString::fromStdString(chunk.text)}});
+                }
+            }
             QStringList lines;for(const auto &text:result.texts)lines<<QString::fromStdString(text);
-            reply(true,QString(),lines.join(QLatin1Char('\n')));
+            reply(true,QString(),lines.join(QLatin1Char('\n')),segments);
         }
     }catch(const std::exception &e){reply(false,QStringLiteral("NPU не смог выполнить модель. Проверьте совместимость OpenVINO/драйвера, попробуйте Whisper tiny/small или выберите GPU.\n")+QString::fromUtf8(e.what()));return 1;}
     return 0;

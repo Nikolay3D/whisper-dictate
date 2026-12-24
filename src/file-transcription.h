@@ -33,7 +33,7 @@ private:
     bool validatePaths(QString &message) const;
     void startChunk(int index);
     void onChunkResult(bool ok, bool empty, const QString &textPath, const QString &message);
-    bool appendChunk(const QString &textPath);
+    bool appendChunk(const QString &textPath,bool timed);
     bool publish();
     void finish(bool ok, bool empty, bool cancelled, const QString &message);
     void cleanupRun();
