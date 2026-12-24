@@ -76,23 +76,13 @@ def load_model(model_dir, device):
         gigaam.create_onnx_session = create_session
 
 
-def phrases(result, offset):
-    """Собирает фразы из токенов, сохраняя исходную пунктуацию."""
-    tokens = result.tokens
-    starts = result.timestamps
-    ends = result.end_timestamps
-    if not tokens or starts is None or ends is None:
-        if result.text.strip():
-            raise ValueError("GigaAM не вернула временные метки")
-        return
-
+def phrases(tokens):
+    """Собирает предложения; паузы сами по себе не заканчивают строку."""
     parts = []
     first = last = 0.0
-    for token, start, end in zip(tokens, starts, ends, strict=True):
-        if parts and token[:1].isspace() and (
-            re.search(r'[.!?…][»”"\')\]]*$', parts[-1]) or start - last >= 0.5
-        ):
-            yield {"start": offset + first, "end": offset + last, "text": "".join(parts).strip()}
+    for token, start, end in tokens:
+        if parts and token[:1].isspace() and re.search(r'[.!?…][»”"\')\]]*$', "".join(parts)):
+            yield {"start": first, "end": last, "text": "".join(parts).strip()}
             parts.clear()
         if not parts:
             first = start
@@ -119,6 +109,7 @@ def serve(model_dir, device):
             raise ValueError("Неверный размер PCM")
         segments = []
         timestamps = []
+        timed_tokens = []
         offset = 0
         while size:
             count = min(size, chunk_samples * 4)
@@ -130,13 +121,23 @@ def serve(model_dir, device):
                 if timed:
                     result = timed_model.recognize(samples, sample_rate=SAMPLE_RATE)
                     text = result.text.strip()
-                    timestamps.extend(phrases(result, offset / SAMPLE_RATE))
+                    if result.tokens and (result.timestamps is None or result.end_timestamps is None):
+                        raise ValueError("GigaAM не вернула временные метки")
+                    starts = result.timestamps if result.timestamps is not None else ()
+                    ends = result.end_timestamps if result.end_timestamps is not None else ()
+                    timed_tokens.extend(
+                        (token, (offset + start * SAMPLE_RATE) / SAMPLE_RATE,
+                         (offset + end * SAMPLE_RATE) / SAMPLE_RATE)
+                        for token, start, end in zip(result.tokens, starts, ends, strict=True)
+                    )
                 else:
                     text = model.recognize(samples, sample_rate=SAMPLE_RATE).strip()
                 if text:
                     segments.append(text)
             size -= count
             offset += len(samples)
+        if timed:
+            timestamps.extend(phrases(timed_tokens))
         reply(ok=True, text=" ".join(segments), segments=timestamps)
 
 

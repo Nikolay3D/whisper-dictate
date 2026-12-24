@@ -105,6 +105,14 @@ double sourceTime(const std::vector<AudioSpan> &spans,double seconds,bool end)
     return (span->sourceStart+qMax<int64_t>(0,sample-span->compactStart))/16000.0;
 }
 
+bool sentenceEnded(const QString &text)
+{
+    QString tail=text.trimmed();
+    const QString closing=QStringLiteral("\"'»”’)]}）】」』");
+    while(!tail.isEmpty()&&closing.contains(tail.back()))tail.chop(1);
+    return !tail.isEmpty()&&QStringLiteral(".!?…。？！").contains(tail.back());
+}
+
 bool writeTimedText(const QString &path,const QJsonArray &segments,const std::vector<AudioSpan> &spans,
                     double offset,QString &error)
 {
@@ -112,6 +120,17 @@ bool writeTimedText(const QString &path,const QJsonArray &segments,const std::ve
     QSaveFile file(path);
     if(!file.open(QIODevice::WriteOnly)){error=file.errorString();return false;}
     bool any=false;
+    QString phraseText;
+    double phraseStart=0,phraseEnd=0;
+    auto flush=[&](){
+        if(phraseText.isEmpty())return true;
+        const QByteArray line=QStringLiteral("[%1–%2] %3\n")
+            .arg(formatTime(offset+phraseStart),formatTime(offset+phraseEnd),phraseText).toUtf8();
+        if(file.write(line)!=line.size()){error=file.errorString();return false;}
+        phraseText.clear();
+        any=true;
+        return true;
+    };
     for(const auto &value:segments) {
         const auto segment=value.toObject();
         const double start=segment.value("start").toDouble(-1);
@@ -119,15 +138,17 @@ bool writeTimedText(const QString &path,const QJsonArray &segments,const std::ve
         if(!std::isfinite(start)||!std::isfinite(end)||start<0||end<start){
             error=QStringLiteral("Некорректная временная метка распознавателя");return false;
         }
-        const QString phrase=segment.value("text").toString().simplified();
-        if(phrase.isEmpty())continue;
+        const QString segmentText=segment.value("text").toString().simplified();
+        if(segmentText.isEmpty())continue;
         const double from=sourceTime(spans,start,false);
         const double to=qMax(from,sourceTime(spans,end,true));
-        const QByteArray line=QStringLiteral("[%1–%2] %3\n")
-            .arg(formatTime(offset+from),formatTime(offset+to),phrase).toUtf8();
-        if(file.write(line)!=line.size()){error=file.errorString();return false;}
-        any=true;
+        if(phraseText.isEmpty())phraseStart=from;
+        else phraseText+=QLatin1Char(' ');
+        phraseText+=segmentText;
+        phraseEnd=to;
+        if(sentenceEnded(phraseText)&&!flush())return false;
     }
+    if(!flush())return false;
     if(!any){error=QStringLiteral("Разметка распознавания пуста");return false;}
     if(!file.commit()){error=file.errorString();return false;}
     return true;
