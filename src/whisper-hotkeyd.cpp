@@ -19,6 +19,7 @@
 #include <QWidget>
 #include <QCursor>
 #include <QAction>
+#include <QActionGroup>
 #include <QKeySequence>
 #include <QTimer>
 #include <QProcess>
@@ -62,6 +63,7 @@
 #include <unistd.h>
 
 #include <KGlobalAccel>
+#include "dictation-output.h"
 #include "recognizer-worker.h"
 #include "recognizer-service.h"
 #include "resource-monitor.h"
@@ -552,13 +554,43 @@ class TrayIndicator : public QObject
 {
     Q_OBJECT
 public:
-    explicit TrayIndicator(const QString &hotkey=QStringLiteral("Ctrl+E"),QObject *parent = nullptr)
+    explicit TrayIndicator(DictationOutput *output, const QString &hotkey=QStringLiteral("Ctrl+E"),QObject *parent = nullptr)
         : QObject(parent), m_tray(new QSystemTrayIcon(this)), m_menu(new QMenu())
     {
         m_hotkeyText=hotkey+QStringLiteral(" — начать или остановить");
         m_status = new QAction(m_menu);
         m_status->setEnabled(false);
         m_menu->addAction(m_status);
+        m_destination = m_menu->addMenu(QStringLiteral("Результат диктовки"));
+        auto *group = new QActionGroup(m_destination);
+        auto *clipboard = m_destination->addAction(QStringLiteral("Только в буфер обмена"));
+        auto *paste = m_destination->addAction(QStringLiteral("Вставлять в активное поле (Ctrl+V)"));
+        for (auto *action : {clipboard, paste}) {
+            action->setCheckable(true);
+            group->addAction(action);
+        }
+        clipboard->setChecked(true);
+        connect(output, &DictationOutput::modeChanged, this, [this, clipboard, paste](bool enabled, const QString &error) {
+            (enabled ? paste : clipboard)->setChecked(true);
+            m_destination->setTitle(QStringLiteral("Результат диктовки"));
+            m_autoPaste = enabled;
+            refreshStatus();
+            if (!error.isEmpty()) {
+                logMsg(error);
+                notify(QStringLiteral("Автовставка выключена"), error);
+            }
+        });
+        auto selectMode = [this, output](bool enabled) {
+            if (enabled && !output->ready())
+                m_destination->setTitle(QStringLiteral("Результат диктовки — ждём разрешения KDE"));
+            output->setAutoPaste(enabled);
+        };
+        connect(group, &QActionGroup::triggered, this, [selectMode, paste](QAction *action) {
+            selectMode(action == paste);
+        });
+        if (QSettings("whisper-dictate", "whisper-hotkeyd").value("autoPaste", false).toBool())
+            QTimer::singleShot(0, this, [selectMode] { selectMode(true); });
+
         m_notifications = m_menu->addAction(QStringLiteral("Показывать уведомления"));
         m_notifications->setCheckable(true);
         m_notifications->setChecked(QSettings(QStringLiteral("whisper-dictate"),
@@ -594,6 +626,7 @@ public:
     {
         const bool changed=m_active!=active||m_transcribing!=transcribing;
         m_active=active;m_transcribing=transcribing;
+        m_destination->setEnabled(!active);
         if(changed) { if(m_active||m_transcribing){m_pulseClock.restart();m_pulseTimer->start();}else m_pulseTimer->stop(); }
         refreshStatus();
     }
@@ -656,6 +689,8 @@ private:
         else label=QStringLiteral("Распознаватель: модель не загружена");
         m_status->setText(label);
         QString tooltip=label+QStringLiteral("\n")+m_hotkeyText;
+        tooltip += m_autoPaste ? QStringLiteral("\nДиктовка → активное поле (Ctrl+V)")
+                               : QStringLiteral("\nДиктовка → буфер обмена");
         if(m_transcribing&&!m_stage.isEmpty()){
             QString stageText=m_stage;
             if(m_stage==QStringLiteral("FinalizingAudio"))stageText=QStringLiteral("Подготовка аудио");
@@ -696,6 +731,8 @@ private:
     QMenu *m_menu;
     QAction *m_status;
     QAction *m_notifications;
+    QMenu *m_destination;
+    bool m_autoPaste = false;
     SettingsDialog *m_settings = nullptr;
     FileTranscriptionDialog *m_fileDialog=nullptr;
     std::function<bool()> m_reserveFileSelection;
@@ -717,9 +754,22 @@ class DictationController : public QObject
 {
     Q_OBJECT
 public:
-    explicit DictationController(OverlayWidget *overlay, QObject *parent = nullptr)
-        : QObject(parent), m_overlay(overlay)
+    explicit DictationController(OverlayWidget *overlay, DictationOutput *output, QObject *parent = nullptr)
+        : QObject(parent), m_overlay(overlay), m_output(output)
     {
+        connect(m_output, &DictationOutput::finished, this, [this](const QString &title, const QString &detail, bool error) {
+            m_state = State::Idle;
+            m_audioPath.clear();
+            m_outputPath.clear();
+            m_operationStage.clear();
+            applyDesiredSettings();
+            setOverlay();
+            if (error) {
+                logMsg(title);
+                beep(QStringLiteral("beep_err"));
+            }
+            notify(title, detail);
+        });
         m_recognizer = new RecognizerService(this);
         m_fileTranscription = new FileTranscription(m_recognizer,this);
         QSettings recognizerSettings(QStringLiteral("whisper-dictate"), QStringLiteral("whisper-hotkeyd"));
@@ -942,6 +992,7 @@ private:
             return;
         }
         m_jobModel=m_appliedBackend==QStringLiteral("npu")?m_appliedNpuModel:m_appliedModel;m_jobVad=m_appliedVad;m_jobKeep=m_appliedKeep;
+        m_jobPaste = m_output->ready();
         m_state = State::Recording;
         setOverlay();
         beep(QStringLiteral("beep_start"));
@@ -1146,28 +1197,19 @@ private:
         }
         archiveText(QString());
 
-        // в буфер обмена (wl-clipboard) и в историю
-        QProcess *copy = new QProcess(this);
-        copy->setProgram(QStringLiteral("wl-copy"));
-        copy->start();
-        copy->write(text.toUtf8());
-        copy->closeWriteChannel();
-        connect(copy, &QProcess::finished, copy, &QObject::deleteLater);
-
         QFile h(historyPath());
         if (h.open(QIODevice::Append | QIODevice::Text)) {
             h.write(text.toUtf8());
             h.write("\n");
         }
 
-        m_state = State::Idle;
-        m_audioPath.clear();
-        m_outputPath.clear();
-        m_operationStage.clear();
-        applyDesiredSettings();
-        setOverlay();
         logMsg(QStringLiteral("готово: ") + text);
-        notify(QStringLiteral("Готово — Ctrl+V"), text);
+        m_operationStage = QStringLiteral("Копирование текста");
+        emit operationStageChanged(m_operationStage);
+        // KWin может активировать даже Tool с WindowDoesNotAcceptFocus.
+        // Скрываем его до запуска wl-copy, чтобы фокус вернулся редактору.
+        m_overlay->hide();
+        m_output->publish(text, m_jobPaste);
     }
 
     void finishFailure(const QString &message = QStringLiteral("Повтори попытку"),bool notificationAlreadyShown=false)
@@ -1199,6 +1241,8 @@ private:
     }
 
     OverlayWidget *m_overlay = nullptr;
+    DictationOutput *m_output;
+    bool m_jobPaste = false;
     RecognizerService *m_recognizer = nullptr;
     FileTranscription *m_fileTranscription=nullptr;
     QString m_desiredModel,m_desiredVadPath;
@@ -1252,8 +1296,9 @@ int main(int argc, char **argv)
     KGlobalAccel::self()->setShortcut(action, QList<QKeySequence>{hotkey});
 
     OverlayWidget overlay;
-    TrayIndicator tray(hotkey.toString());
-    DictationController controller(&overlay);
+    DictationOutput output;
+    TrayIndicator tray(&output, hotkey.toString());
+    DictationController controller(&overlay, &output);
 
     QObject::connect(action, &QAction::triggered, &controller, &DictationController::toggle);
     QObject::connect(&tray,&TrayIndicator::quitRequested,&controller,&DictationController::requestQuit);
