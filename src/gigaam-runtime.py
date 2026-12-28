@@ -89,7 +89,7 @@ def phrases(tokens):
         parts.append(token)
         last = end
     if parts:
-        yield {"start": offset + first, "end": offset + last, "text": "".join(parts).strip()}
+        yield {"start": first, "end": last, "text": "".join(parts).strip()}
 
 
 def serve(model_dir, device):
